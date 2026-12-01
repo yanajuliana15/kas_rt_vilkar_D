@@ -22,6 +22,7 @@ import {
   AlertCircle,
   Loader2,
   FileDown,
+  Percent,
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -177,6 +178,12 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   });
   const [hapusList, setHapusList] = useState<Tagihan[]>([]);
   const [hapusLoading, setHapusLoading] = useState(false);
+
+  // === Potongan Iuran: atur warga berpotongan / bebas iuran dari menu Tagihan ===
+  const [potonganOpen, setPotonganOpen] = useState(false);
+  const [potonganSearch, setPotonganSearch] = useState("");
+  const [potonganDraft, setPotonganDraft] = useState<Record<string, string>>({});
+  const [potonganSavingId, setPotonganSavingId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [actionTarget, setActionTarget] = useState<{ tagihan: Tagihan; action: "bayar" | "batal" } | null>(null);
@@ -442,6 +449,10 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
       toast({ title: "Tidak ada warga", description: `Tidak ada warga aktif di Gang ${bulkForm.gang}`, variant: "destructive" });
       return;
     }
+    if (bulkTargets.length > 0 && bulkCreateCount === 0) {
+      toast({ title: "Tidak ada tagihan dibuat", description: "Semua warga target bebas iuran (potongan 100%)", variant: "destructive" });
+      return;
+    }
     setSaving(true);
     try {
       const res = await authFetch("/api/tagihan?bulk=true", {
@@ -549,6 +560,49 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
     if (bulkForm.gang === "all") return aktif;
     return aktif.filter((w) => gangOf(w) === bulkForm.gang);
   }, [wargaList, bulkForm.gang]);
+
+  // Potongan iuran: penanda [potongan:X] di Keterangan warga (sinkron dengan api/tagihan/route.ts)
+  const potonganOf = useCallback((w: { keterangan?: string | null }): number => {
+    const m = /\[potongan:(\d{1,3})\]/.exec(w.keterangan || "");
+    if (!m) return 0;
+    return Math.max(0, Math.min(100, Number(m[1])));
+  }, []);
+
+  const bulkBebasCount = bulkTargets.filter((w) => potonganOf(w) >= 100).length;
+  const bulkPotonganCount = bulkTargets.filter((w) => {
+    const p = potonganOf(w);
+    return p > 0 && p < 100;
+  }).length;
+  const bulkCreateCount = bulkTargets.length - bulkBebasCount;
+
+  // Simpan potongan satu warga (PATCH /api/tagihan?potongan=true — tersimpan di Keterangan warga)
+  async function simpanPotongan(w: Warga) {
+    const raw = potonganDraft[w.id] ?? String(potonganOf(w));
+    const pot = Math.max(0, Math.min(100, Math.round(Number(raw) || 0)));
+    setPotonganSavingId(w.id);
+    try {
+      const res = await authFetch("/api/tagihan?potongan=true", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ wargaId: w.id, potonganPersen: pot }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Gagal menyimpan potongan");
+      setWargaList((prev) =>
+        prev.map((x) => (x.id === w.id ? { ...x, keterangan: json.keterangan } : x))
+      );
+      setPotonganDraft((prev) => ({ ...prev, [w.id]: String(pot) }));
+      toast({ title: "Tersimpan", description: json.message });
+    } catch (err) {
+      toast({
+        title: "Gagal",
+        description: err instanceof Error ? err.message : "Terjadi kesalahan",
+        variant: "destructive",
+      });
+    } finally {
+      setPotonganSavingId(null);
+    }
+  }
 
   // === Hapus Massal: tagihan BELUM BAYAR yang sudah digenerate ===
   // Ambil data asli dari database sesuai jenis+bulan+tahun yang dipilih
@@ -783,6 +837,19 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                 <Trash2 className="h-4 w-4" />
                 <span className="hidden sm:inline">Hapus Massal</span>
                 <span className="sm:hidden">Hapus</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setPotonganDraft({});
+                  setPotonganOpen(true);
+                }}
+                className="gap-1.5 border-amber-200 text-amber-600 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700 dark:border-amber-900 dark:text-amber-400 dark:hover:bg-amber-950/40 dark:hover:text-amber-300"
+              >
+                <Percent className="h-4 w-4" />
+                <span className="hidden sm:inline">Potongan Iuran</span>
+                <span className="sm:hidden">Potongan</span>
               </Button>
               <Button onClick={openCreate} className="gap-1.5 shadow-md bg-gradient-to-r from-violet-500 to-purple-600 hover:from-violet-600 hover:to-purple-700">
                 <Plus className="h-4 w-4" /> Input Tagihan
@@ -1651,15 +1718,27 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
             {bulkForm.status === "lunas" ? (
               <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/40 p-3 text-xs text-emerald-700 dark:text-emerald-300">
                 <CheckCircle2 className="h-3.5 w-3.5 inline mr-1" />
-                Akan membuat <span className="font-bold">{bulkTargets.length} tagihan SUDAH LUNAS</span>
+                Akan membuat <span className="font-bold">{bulkCreateCount} tagihan SUDAH LUNAS</span>
                 {bulkForm.gang !== "all" && <> untuk <span className="font-bold">Gang {bulkForm.gang}</span></>} dengan nominal {formatRupiah(Number(bulkForm.nominal) || 0)}/warga.
+                {bulkPotonganCount > 0 && (
+                  <>Ada <span className="font-bold">{bulkPotonganCount} warga berpotongan</span> — nominal otomatis dikurangi sesuai persentase{bulkBebasCount > 0 ? <> dan <span className="font-bold">{bulkBebasCount} warga bebas iuran</span> dilewati</> : null}. </>
+                )}
+                {bulkPotonganCount === 0 && bulkBebasCount > 0 && (
+                  <><span className="font-bold">{bulkBebasCount} warga bebas iuran</span> (potongan 100%) dilewati. </>
+                )}
                 Pembayaran otomatis masuk ke Kas Vilkar Kosambi Blok D (kategori: {bulkForm.jenisTagihan}).
               </div>
             ) : (
               <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 p-3 text-xs text-rose-700 dark:text-rose-300">
                 <XCircle className="h-3.5 w-3.5 inline mr-1" />
-                Akan membuat <span className="font-bold">{bulkTargets.length} tagihan BELUM BAYAR</span>
+                Akan membuat <span className="font-bold">{bulkCreateCount} tagihan BELUM BAYAR</span>
                 {bulkForm.gang !== "all" && <> untuk <span className="font-bold">Gang {bulkForm.gang}</span></>} dengan nominal {formatRupiah(Number(bulkForm.nominal) || 0)}/warga. Tandai lunas nanti via matriks/daftar.
+                {bulkPotonganCount > 0 && (
+                  <>Ada <span className="font-bold">{bulkPotonganCount} warga berpotongan</span> — nominal otomatis dikurangi sesuai persentase{bulkBebasCount > 0 ? <> dan <span className="font-bold">{bulkBebasCount} warga bebas iuran</span> dilewati</> : null}. </>
+                )}
+                {bulkPotonganCount === 0 && bulkBebasCount > 0 && (
+                  <><span className="font-bold">{bulkBebasCount} warga bebas iuran</span> (potongan 100%) dilewati. </>
+                )}
               </div>
             )}
             <DialogFooter>
@@ -1855,6 +1934,87 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* Dialog Potongan Iuran — atur warga berpotongan / bebas iuran */}
+      <Dialog open={potonganOpen} onOpenChange={setPotonganOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Percent className="h-4 w-4" /> Potongan Iuran Warga
+            </DialogTitle>
+            <DialogDescription>
+              Atur warga yang bayar lebih murah atau tidak bayar iuran (mis. pengurus RT):
+              <b>100</b> = bebas iuran (tidak dibuatkan tagihan saat Generate Massal), <b>1–99</b> = nominal
+              tagihan dikurangi, <b>0</b> = bayar penuh. Tersimpan sebagai penanda di kolom Keterangan warga.
+            </DialogDescription>
+          </DialogHeader>
+          <Input
+            placeholder="Cari nama / NIK / gang..."
+            value={potonganSearch}
+            onChange={(e) => setPotonganSearch(e.target.value)}
+          />
+          <div className="max-h-[50vh] overflow-y-auto rounded-lg border divide-y">
+            {wargaList
+              .filter((w) => {
+                const q = potonganSearch.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  w.namaLengkap.toLowerCase().includes(q) ||
+                  (w.nik || "").toLowerCase().includes(q) ||
+                  gangOf(w).toLowerCase().includes(q)
+                );
+              })
+              .map((w) => {
+                const p0 = potonganOf(w);
+                return (
+                  <div key={w.id} className="flex items-center gap-2 px-3 py-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-medium truncate">
+                        {w.namaLengkap}
+                        {w.status !== "aktif" && (
+                          <span className="ml-1 text-xs text-muted-foreground">(nonaktif)</span>
+                        )}
+                      </p>
+                      <p className="text-xs text-muted-foreground truncate">
+                        Gang {gangOf(w) || "-"} · {w.noRumah || w.nik}
+                      </p>
+                    </div>
+                    {p0 >= 100 ? (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500 text-white shrink-0">BEBAS</span>
+                    ) : p0 > 0 ? (
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-amber-500 text-amber-600 shrink-0">{p0}%</span>
+                    ) : null}
+                    <Input
+                      type="number"
+                      min={0}
+                      max={100}
+                      className="w-20 h-8 text-sm shrink-0"
+                      value={potonganDraft[w.id] ?? String(p0)}
+                      onChange={(e) => setPotonganDraft((prev) => ({ ...prev, [w.id]: e.target.value }))}
+                    />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-8 px-2 text-xs shrink-0"
+                      disabled={potonganSavingId === w.id}
+                      onClick={() => simpanPotongan(w)}
+                    >
+                      {potonganSavingId === w.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Simpan"}
+                    </Button>
+                  </div>
+                );
+              })}
+            {wargaList.length === 0 && (
+              <p className="text-sm text-muted-foreground p-3">Belum ada data warga.</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPotonganOpen(false)}>
+              Tutup
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
