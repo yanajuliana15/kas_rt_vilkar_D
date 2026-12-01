@@ -167,6 +167,16 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
 
   const [inputOpen, setInputOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
+  const [hapusOpen, setHapusOpen] = useState(false);
+  const [hapusConfirmOpen, setHapusConfirmOpen] = useState(false);
+  const [hapusForm, setHapusForm] = useState({
+    jenisTagihan: JENIS_TAGIHAN[0],
+    bulan: String(new Date().getMonth() + 1),
+    tahun: String(new Date().getFullYear()),
+    gang: "all", // "all" = semua gang, atau label gang (mis. "D3/D4") untuk hapus per gang
+  });
+  const [hapusList, setHapusList] = useState<Tagihan[]>([]);
+  const [hapusLoading, setHapusLoading] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [actionTarget, setActionTarget] = useState<{ tagihan: Tagihan; action: "bayar" | "batal" } | null>(null);
@@ -540,6 +550,76 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
     return aktif.filter((w) => gangOf(w) === bulkForm.gang);
   }, [wargaList, bulkForm.gang]);
 
+  // === Hapus Massal: tagihan BELUM BAYAR yang sudah digenerate ===
+  // Ambil data asli dari database sesuai jenis+bulan+tahun yang dipilih
+  const fetchHapusPreview = useCallback(async () => {
+    setHapusLoading(true);
+    try {
+      const res = await authFetch(
+        `/api/tagihan?year=${hapusForm.tahun}&month=${hapusForm.bulan}&jenis=${encodeURIComponent(hapusForm.jenisTagihan)}&status=belum_bayar`
+      );
+      const json = await res.json();
+      setHapusList(res.ok ? json.data || [] : []);
+    } catch {
+      setHapusList([]);
+    } finally {
+      setHapusLoading(false);
+    }
+  }, [hapusForm.tahun, hapusForm.bulan, hapusForm.jenisTagihan]);
+
+  useEffect(() => {
+    if (hapusOpen) fetchHapusPreview();
+  }, [hapusOpen, fetchHapusPreview]);
+
+  // Yang akan dihapus: tagihan belum bayar pada gang terpilih (atau semua jika "all")
+  const hapusTargets = useMemo(() => {
+    if (hapusForm.gang === "all") return hapusList;
+    return hapusList.filter((t) => gangOf(t.warga) === hapusForm.gang);
+  }, [hapusList, hapusForm.gang]);
+
+  const hapusTotalNominal = useMemo(
+    () => hapusTargets.reduce((a, b) => a + b.nominal, 0),
+    [hapusTargets]
+  );
+
+  async function handleBulkDelete() {
+    if (!hapusForm.jenisTagihan || !hapusForm.bulan || !hapusForm.tahun) {
+      toast({ title: "Validasi gagal", description: "Jenis, bulan, dan tahun wajib diisi", variant: "destructive" });
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await authFetch("/api/tagihan?bulk=true", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jenisTagihan: hapusForm.jenisTagihan,
+          bulan: Number(hapusForm.bulan),
+          tahun: Number(hapusForm.tahun),
+          gang: hapusForm.gang === "all" ? undefined : hapusForm.gang,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Gagal menghapus");
+      toast({
+        title: "Berhasil",
+        description: json.message,
+      });
+      setHapusConfirmOpen(false);
+      setHapusOpen(false);
+      fetchList();
+      onRefresh?.();
+    } catch (err) {
+      toast({
+        title: "Gagal",
+        description: err instanceof Error ? err.message : "Terjadi kesalahan",
+        variant: "destructive",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
   // Baris matriks: saring per gang + urut D1 -> D11
   const matrixWarga = useMemo(() => {
     return wargaList
@@ -693,6 +773,16 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                 <Zap className="h-4 w-4" />
                 <span className="hidden sm:inline">Generate Massal</span>
                 <span className="sm:hidden">Massal</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setHapusOpen(true)}
+                className="gap-1.5 border-rose-200 text-rose-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 dark:border-rose-900 dark:text-rose-400 dark:hover:bg-rose-950/40 dark:hover:text-rose-300"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span className="hidden sm:inline">Hapus Massal</span>
+                <span className="sm:hidden">Hapus</span>
               </Button>
               <Button onClick={openCreate} className="gap-1.5 shadow-md bg-gradient-to-r from-violet-500 to-purple-600 hover:from-violet-600 hover:to-purple-700">
                 <Plus className="h-4 w-4" /> Input Tagihan
@@ -1582,6 +1672,128 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Bulk Delete Dialog */}
+      <Dialog open={hapusOpen} onOpenChange={setHapusOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Hapus Tagihan Massal</DialogTitle>
+            <DialogDescription>
+              Menghapus tagihan yang sudah pernah dibuat (mis. hasil Generate Massal) — pilih <b>semua gang</b> atau <b>satu gang saja</b>. Hanya tagihan <b>BELUM BAYAR</b> yang dihapus; yang sudah lunas tidak tersentuh karena tercatat di kas.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-2">
+              <Label htmlFor="hapusJenis">Jenis Tagihan *</Label>
+              <Select
+                value={hapusForm.jenisTagihan}
+                onValueChange={(v) => setHapusForm({ ...hapusForm, jenisTagihan: v })}
+              >
+                <SelectTrigger id="hapusJenis"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {jenisList.map((j) => (
+                    <SelectItem key={j} value={j}>{j}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="hapusBulan">Bulan *</Label>
+              <Select value={hapusForm.bulan} onValueChange={(v) => setHapusForm({ ...hapusForm, bulan: v })}>
+                <SelectTrigger id="hapusBulan"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {BULAN_NAMA.map((b, i) => (
+                    <SelectItem key={i} value={String(i + 1)}>{b}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="hapusTahun">Tahun *</Label>
+              <Input
+                id="hapusTahun"
+                type="number"
+                min="2020"
+                max="2100"
+                value={hapusForm.tahun}
+                onChange={(e) => setHapusForm({ ...hapusForm, tahun: e.target.value })}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="hapusGang">Gang</Label>
+              <Select value={hapusForm.gang} onValueChange={(v) => setHapusForm({ ...hapusForm, gang: v })}>
+                <SelectTrigger id="hapusGang"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Semua Gang</SelectItem>
+                  {gangs.map(([g, n]) => (
+                    <SelectItem key={g} value={g}>Gang {g}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 p-3 text-xs text-rose-700 dark:text-rose-300">
+            {hapusLoading ? (
+              <span className="inline-flex items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Menghitung tagihan...
+              </span>
+            ) : hapusTargets.length === 0 ? (
+              <>
+                <XCircle className="h-3.5 w-3.5 inline mr-1" />
+                Tidak ada tagihan BELUM BAYAR yang cocok — tidak ada yang perlu dihapus.
+              </>
+            ) : (
+              <>
+                <Trash2 className="h-3.5 w-3.5 inline mr-1" />
+                Akan menghapus <span className="font-bold">{hapusTargets.length} tagihan BELUM BAYAR</span>
+                {hapusForm.gang !== "all" && <> milik <span className="font-bold">Gang {hapusForm.gang}</span></>} —
+                jenis {hapusForm.jenisTagihan}, {BULAN_NAMA[Number(hapusForm.bulan) - 1]} {hapusForm.tahun},
+                total {formatRupiah(hapusTotalNominal)}. Tindakan ini tidak bisa dibatalkan.
+              </>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setHapusOpen(false)}>Batal</Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={hapusLoading || hapusTargets.length === 0 || saving}
+              onClick={() => setHapusConfirmOpen(true)}
+              className="gap-1.5"
+            >
+              <Trash2 className="h-4 w-4" />
+              Hapus Sekarang
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Konfirmasi hapus massal */}
+      <AlertDialog open={hapusConfirmOpen} onOpenChange={setHapusConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Hapus {hapusTargets.length} Tagihan Belum Bayar?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {hapusForm.gang !== "all" ? `Gang ${hapusForm.gang} — ` : ""}
+              Jenis {hapusForm.jenisTagihan}, {BULAN_NAMA[Number(hapusForm.bulan) - 1]} {hapusForm.tahun}.
+              Semua tagihan belum bayar yang cocok akan dihapus permanen dan tidak bisa dikembalikan.
+              Tagihan yang sudah lunas tidak terpengaruh.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Batal</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleBulkDelete}
+              disabled={saving}
+              className="bg-rose-600 hover:bg-rose-700 focus-visible:ring-rose-600"
+            >
+              {saving ? "Menghapus..." : "Ya, Hapus"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Action confirm (bayar/batal) */}
       <AlertDialog open={!!actionTarget} onOpenChange={(o) => !o && setActionTarget(null)}>
