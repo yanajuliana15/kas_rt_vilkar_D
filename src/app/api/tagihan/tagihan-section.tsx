@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useMemo } from "react";
 import {
   Receipt,
   Plus,
@@ -82,6 +82,75 @@ interface TagihanStats {
   perJenis: { jenis: string; count: number; nominal: number; lunas: number; belum: number }[];
 }
 
+// ---- Urutan & filter Gang (hanya tampilan — data di database tidak diubah) ----
+
+// Urut alami: D1-01 < D2-09 < D10-04 < D11-30 (bukan urutan teks biasa)
+function naturalCompare(a: string, b: string): number {
+  const pa = a.toLowerCase().match(/\d+|\D+/g) ?? [];
+  const pb = b.toLowerCase().match(/\d+|\D+/g) ?? [];
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const x = pa[i];
+    const y = pb[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const nx = /^\d+$/.test(x);
+    const ny = /^\d+$/.test(y);
+    if (nx && ny) {
+      const d = parseInt(x, 10) - parseInt(y, 10);
+      if (d !== 0) return d;
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+// ---- Pembagian gang sesuai buku tagihan RT: kelompok penagihan antar blok ----
+// Satu kelompok bisa menyambung 2 blok, mis. D1 rumah 13-27 + D2 rumah 1-11.
+const GANG_SECTIONS: { label: string; blok: number; min: number; max: number }[] = [
+  { label: "D1/D2", blok: 1, min: 13, max: 27 },
+  { label: "D1/D2", blok: 2, min: 1, max: 11 },
+  { label: "D3/D4", blok: 3, min: 1, max: 12 },
+  { label: "D3/D4", blok: 4, min: 1, max: 12 },
+  { label: "D4/D5", blok: 4, min: 13, max: 25 },
+  { label: "D4/D5", blok: 5, min: 1, max: 13 },
+  { label: "D5/D6", blok: 5, min: 14, max: 27 },
+  { label: "D5/D6", blok: 6, min: 1, max: 15 },
+  { label: "D6/D7", blok: 6, min: 16, max: 30 },
+  { label: "D6/D7", blok: 7, min: 1, max: 16 },
+  { label: "D7/D8", blok: 7, min: 17, max: 32 },
+  { label: "D7/D8", blok: 8, min: 1, max: 12 },
+  { label: "D7/D8", blok: 8, min: 24, max: 35 },
+  { label: "D7/D8", blok: 9, min: 1, max: 14 },
+  { label: "D10", blok: 10, min: 1, max: 999 },
+  { label: "D11", blok: 11, min: 1, max: 999 },
+];
+
+// Ambil nomor blok & nomor rumah dari NIK / no. rumah, mis. "D4-12" -> blok 4, rumah 12
+function parseBlokRumah(nik?: string | null, rumah?: string | null): { blok: number; rumah: number } | null {
+  const s = (nik || "").trim();
+  const m = s.match(/^D\s*(\d+)\s*[-/\s]\s*(\d+)$/i); // bentuk "D4-12" / "D4/12" / "D4 12"
+  if (m) return { blok: parseInt(m[1], 10), rumah: parseInt(m[2], 10) };
+  const b = s.match(/^D\s*(\d+)/i); // NIK "D4..." -> nomor rumah diambil dari kolom no. rumah
+  if (b) {
+    const h = (rumah || "").match(/(\d+)/);
+    if (h) return { blok: parseInt(b[1], 10), rumah: parseInt(h[1], 10) };
+    const h2 = s.match(/(\d+)\s*$/); // no. rumah kosong -> pakai angka di ujung NIK
+    if (h2) return { blok: parseInt(b[1], 10), rumah: parseInt(h2[1], 10) };
+  }
+  return null;
+}
+
+// Kelompok gang menurut buku; rumah di luar daftar dikelompokkan per blok (mis. "D8")
+function gangOf(warga?: { nik?: string | null; noRumah?: string | null } | null): string {
+  if (!warga) return "";
+  const p = parseBlokRumah(warga.nik, warga.noRumah);
+  if (!p) return "";
+  const sec = GANG_SECTIONS.find((s) => s.blok === p.blok && p.rumah >= s.min && p.rumah <= s.max);
+  return sec ? sec.label : `D${p.blok}`;
+}
+
 export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   const [list, setList] = useState<Tagihan[]>([]);
   const [stats, setStats] = useState<TagihanStats | null>(null);
@@ -93,10 +162,21 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   const [filterBulan, setFilterBulan] = useState<string>("all");
   const [filterStatus, setFilterStatus] = useState<string>("all");
   const [filterWarga, setFilterWarga] = useState<string>("all");
+  const [filterGang, setFilterGang] = useState<string>("all");
   const [viewMode, setViewMode] = useState<"matrix" | "list">("matrix");
 
   const [inputOpen, setInputOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
+  const [hapusOpen, setHapusOpen] = useState(false);
+  const [hapusConfirmOpen, setHapusConfirmOpen] = useState(false);
+  const [hapusForm, setHapusForm] = useState({
+    jenisTagihan: JENIS_TAGIHAN[0],
+    bulan: String(new Date().getMonth() + 1),
+    tahun: String(new Date().getFullYear()),
+    gang: "all", // "all" = semua gang, atau label gang (mis. "D3/D4") untuk hapus per gang
+  });
+  const [hapusList, setHapusList] = useState<Tagihan[]>([]);
+  const [hapusLoading, setHapusLoading] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [actionTarget, setActionTarget] = useState<{ tagihan: Tagihan; action: "bayar" | "batal" } | null>(null);
@@ -141,6 +221,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
     nominal: "25000",
     bulan: String(new Date().getMonth() + 1),
     tahun: String(new Date().getFullYear()),
+    gang: "all", // "all" = semua warga aktif, atau label gang (mis. "D3/D4") untuk generate per gang
     keterangan: "",
     status: "belum_bayar" as "belum_bayar" | "lunas",
     tanggalBayar: todayISO(),
@@ -357,6 +438,10 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
       toast({ title: "Validasi gagal", description: "Semua field wajib diisi", variant: "destructive" });
       return;
     }
+    if (bulkForm.gang !== "all" && bulkTargets.length === 0) {
+      toast({ title: "Tidak ada warga", description: `Tidak ada warga aktif di Gang ${bulkForm.gang}`, variant: "destructive" });
+      return;
+    }
     setSaving(true);
     try {
       const res = await authFetch("/api/tagihan?bulk=true", {
@@ -367,6 +452,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
           nominal: Number(bulkForm.nominal),
           bulan: Number(bulkForm.bulan),
           tahun: Number(bulkForm.tahun),
+          gang: bulkForm.gang === "all" ? undefined : bulkForm.gang,
           keterangan: bulkForm.keterangan,
           status: bulkForm.status,
           tanggalBayar: bulkForm.status === "lunas" ? bulkForm.tanggalBayar : undefined,
@@ -445,7 +531,118 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
 
   // Build matrix data: warga x bulan untuk jenis terpilih (matrix view)
   const matrixJenis = filterJenis !== "all" ? filterJenis : (jenisList[0] || JENIS_TAGIHAN[0]);
-  const matrixWarga = wargaList.filter((w) => w.status === "aktif");
+
+  // Daftar gang yang ada di data + jumlah warga aktifnya (dinamis, ikut data asli)
+  const gangs = useMemo(() => {
+    const count = new Map<string, number>();
+    wargaList.forEach((w) => {
+      if (w.status !== "aktif") return;
+      const g = gangOf(w);
+      if (g) count.set(g, (count.get(g) || 0) + 1);
+    });
+    return Array.from(count.entries()).sort((a, b) => naturalCompare(a[0], b[0]));
+  }, [wargaList]);
+
+  // Target Generate Massal: warga aktif pada gang terpilih (atau semua jika "all")
+  const bulkTargets = useMemo(() => {
+    const aktif = wargaList.filter((w) => w.status === "aktif");
+    if (bulkForm.gang === "all") return aktif;
+    return aktif.filter((w) => gangOf(w) === bulkForm.gang);
+  }, [wargaList, bulkForm.gang]);
+
+  // === Hapus Massal: tagihan BELUM BAYAR yang sudah digenerate ===
+  // Ambil data asli dari database sesuai jenis+bulan+tahun yang dipilih
+  const fetchHapusPreview = useCallback(async () => {
+    setHapusLoading(true);
+    try {
+      const res = await authFetch(
+        `/api/tagihan?year=${hapusForm.tahun}&month=${hapusForm.bulan}&jenis=${encodeURIComponent(hapusForm.jenisTagihan)}&status=belum_bayar`
+      );
+      const json = await res.json();
+      setHapusList(res.ok ? json.data || [] : []);
+    } catch {
+      setHapusList([]);
+    } finally {
+      setHapusLoading(false);
+    }
+  }, [hapusForm.tahun, hapusForm.bulan, hapusForm.jenisTagihan]);
+
+  useEffect(() => {
+    if (hapusOpen) fetchHapusPreview();
+  }, [hapusOpen, fetchHapusPreview]);
+
+  // Yang akan dihapus: tagihan belum bayar pada gang terpilih (atau semua jika "all")
+  const hapusTargets = useMemo(() => {
+    if (hapusForm.gang === "all") return hapusList;
+    return hapusList.filter((t) => gangOf(t.warga) === hapusForm.gang);
+  }, [hapusList, hapusForm.gang]);
+
+  const hapusTotalNominal = useMemo(
+    () => hapusTargets.reduce((a, b) => a + b.nominal, 0),
+    [hapusTargets]
+  );
+
+  async function handleBulkDelete() {
+    if (!hapusForm.jenisTagihan || !hapusForm.bulan || !hapusForm.tahun) {
+      toast({ title: "Validasi gagal", description: "Jenis, bulan, dan tahun wajib diisi", variant: "destructive" });
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await authFetch("/api/tagihan?bulk=true", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jenisTagihan: hapusForm.jenisTagihan,
+          bulan: Number(hapusForm.bulan),
+          tahun: Number(hapusForm.tahun),
+          gang: hapusForm.gang === "all" ? undefined : hapusForm.gang,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Gagal menghapus");
+      toast({
+        title: "Berhasil",
+        description: json.message,
+      });
+      setHapusConfirmOpen(false);
+      setHapusOpen(false);
+      fetchList();
+      onRefresh?.();
+    } catch (err) {
+      toast({
+        title: "Gagal",
+        description: err instanceof Error ? err.message : "Terjadi kesalahan",
+        variant: "destructive",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  // Baris matriks: saring per gang + urut D1 -> D11
+  const matrixWarga = useMemo(() => {
+    return wargaList
+      .filter((w) => w.status === "aktif")
+      .filter((w) => filterGang === "all" || gangOf(w) === filterGang)
+      .sort(
+        (a, b) =>
+          naturalCompare(a.nik, b.nik) ||
+          (a.namaLengkap || "").localeCompare(b.namaLengkap || "", "id")
+      );
+  }, [wargaList, filterGang]);
+
+  // Tagihan di mode Daftar: saring per gang + urut menurut warga (D1 -> D11)
+  const visibleList = useMemo(() => {
+    const filtered =
+      filterGang === "all" ? list : list.filter((t) => gangOf(t.warga) === filterGang);
+    return [...filtered].sort(
+      (a, b) =>
+        naturalCompare(a.warga?.nik || "", b.warga?.nik || "") ||
+        (a.warga?.namaLengkap || "").localeCompare(b.warga?.namaLengkap || "", "id") ||
+        a.bulan - b.bulan
+    );
+  }, [list, filterGang]);
   const matrixData = matrixWarga.map((w) => {
     const months: { month: number; tagihan?: Tagihan }[] = [];
     for (let i = 1; i <= 12; i++) {
@@ -461,6 +658,25 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
       .reduce((a, b) => a + (b.tagihan?.nominal || 0), 0);
     return { warga: w, months, paid, totalNominal, totalLunas };
   });
+
+  // TOTAL per bulan: menjumlahkan tagihan yang tampil di matriks (ikut filter gang & jenis)
+  const matrixTotals = Array.from({ length: 12 }, (_, i) => {
+    let nominal = 0;
+    let lunas = 0;
+    let belum = 0;
+    let count = 0;
+    matrixData.forEach((row) => {
+      const t = row.months[i]?.tagihan;
+      if (!t) return;
+      nominal += t.nominal;
+      count += 1;
+      if (t.status === "lunas") lunas += t.nominal;
+      else belum += t.nominal;
+    });
+    return { month: i + 1, nominal, lunas, belum, count };
+  });
+  const matrixTotalSemua = matrixTotals.reduce((a, b) => a + b.nominal, 0);
+  const matrixTotalLunas = matrixTotals.reduce((a, b) => a + b.lunas, 0);
 
   const collectionRate = stats && stats.totalNominal > 0
     ? Math.round((stats.totalLunas / stats.totalNominal) * 100)
@@ -558,6 +774,16 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                 <span className="hidden sm:inline">Generate Massal</span>
                 <span className="sm:hidden">Massal</span>
               </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setHapusOpen(true)}
+                className="gap-1.5 border-rose-200 text-rose-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 dark:border-rose-900 dark:text-rose-400 dark:hover:bg-rose-950/40 dark:hover:text-rose-300"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span className="hidden sm:inline">Hapus Massal</span>
+                <span className="sm:hidden">Hapus</span>
+              </Button>
               <Button onClick={openCreate} className="gap-1.5 shadow-md bg-gradient-to-r from-violet-500 to-purple-600 hover:from-violet-600 hover:to-purple-700">
                 <Plus className="h-4 w-4" /> Input Tagihan
               </Button>
@@ -565,7 +791,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
           </div>
 
           {/* Filters */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 mt-4">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2 mt-4">
             <div className="space-y-1">
               <Label className="text-xs">Tahun</Label>
               <div className="flex gap-1">
@@ -613,6 +839,18 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                 </SelectContent>
               </Select>
             </div>
+            <div className="space-y-1">
+              <Label className="text-xs">Gang</Label>
+              <Select value={filterGang} onValueChange={setFilterGang}>
+                <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Semua</SelectItem>
+                  {gangs.map(([g, n]) => (
+                    <SelectItem key={g} value={g}>Gang {g} ({n})</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
             <div className="space-y-1 col-span-2 sm:col-span-1">
               <Label className="text-xs">Warga</Label>
               <Select value={filterWarga} onValueChange={setFilterWarga}>
@@ -647,7 +885,9 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
             matrixWarga.length === 0 ? (
               <div className="text-center py-12 text-muted-foreground">
                 <Users className="h-10 w-10 mx-auto mb-2 opacity-40" />
-                Belum ada warga aktif. Tambahkan data warga terlebih dahulu.
+                {filterGang !== "all"
+                  ? `Tidak ada warga aktif di Gang ${filterGang}.`
+                  : "Belum ada warga aktif. Tambahkan data warga terlebih dahulu."}
               </div>
             ) : (
               <>
@@ -656,6 +896,9 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                   <span className="text-muted-foreground">Matriks untuk jenis:</span>
                   <Badge className="bg-violet-500 hover:bg-violet-600">{matrixJenis}</Badge>
                   <span className="text-muted-foreground">tahun {year}</span>
+                  {filterGang !== "all" && (
+                    <Badge className="bg-blue-500 hover:bg-blue-600">Gang {filterGang}</Badge>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-4 mb-3 text-xs">
                   <div className="flex items-center gap-1.5">
@@ -673,6 +916,40 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                   <div className="flex items-center gap-1.5">
                     <span className="inline-flex h-4 w-4 rounded bg-muted" />
                     <span className="text-muted-foreground">Belum ada tagihan</span>
+                  </div>
+                </div>
+                {/* TOTAL per bulan (HP) — mengikuti filter yang dipilih */}
+                <div className="md:hidden mb-3">
+                  <div className="text-xs font-medium text-muted-foreground mb-1.5">
+                    Total per bulan {year}
+                    {filterGang !== "all" ? ` — Gang ${filterGang}` : ""}
+                    {filterJenis !== "all" ? ` — ${matrixJenis}` : ""}
+                  </div>
+                  <div className="flex gap-1.5 overflow-x-auto pb-1 scrollbar-thin">
+                    {matrixTotals.map((t) => (
+                      <div
+                        key={t.month}
+                        className={`flex-shrink-0 rounded-lg border px-2.5 py-1.5 text-center min-w-[78px] ${
+                          t.nominal > 0 ? "bg-background" : "bg-muted/40 text-muted-foreground"
+                        }`}
+                        title={`${BULAN_NAMA[t.month - 1]} ${year}: ${t.count} tagihan — total ${formatRupiah(t.nominal)}, lunas ${formatRupiah(t.lunas)}, belum ${formatRupiah(t.belum)}`}
+                      >
+                        <div className="text-[11px] font-semibold">{BULAN_LABEL[t.month - 1]}</div>
+                        <div className="text-[10px] font-bold text-violet-600">
+                          {t.nominal > 0 ? formatRupiah(t.nominal) : "—"}
+                        </div>
+                        {t.nominal > 0 && (
+                          <div className="text-[9px] text-emerald-600 leading-tight">
+                            Lunas {formatRupiah(t.lunas)}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                    <div className="flex-shrink-0 rounded-lg bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-800 px-2.5 py-1.5 text-center min-w-[88px]">
+                      <div className="text-[11px] font-semibold text-violet-700 dark:text-violet-300">Semua</div>
+                      <div className="text-[10px] font-bold text-violet-600">{formatRupiah(matrixTotalSemua)}</div>
+                      <div className="text-[9px] text-emerald-600 leading-tight">Lunas {formatRupiah(matrixTotalLunas)}</div>
+                    </div>
                   </div>
                 </div>
                 {/* MOBILE: card per warga, 12 bulan grid 4x3 */}
@@ -822,6 +1099,36 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                         );
                       })}
                     </tbody>
+                    <tfoot>
+                      <tr className="border-t-2 bg-muted/60 font-semibold">
+                        <td className="sticky left-0 z-10 px-3 py-2 bg-muted/60 border-r text-xs uppercase tracking-wide">
+                          Total
+                        </td>
+                        {matrixTotals.map((t) => (
+                          <td
+                            key={t.month}
+                            className="p-1 text-center align-middle"
+                            title={`${BULAN_NAMA[t.month - 1]} ${year}: ${t.count} tagihan — lunas ${formatRupiah(t.lunas)}, belum ${formatRupiah(t.belum)}`}
+                          >
+                            {t.nominal > 0 ? (
+                              <div className="leading-tight">
+                                <div className="text-[10px] font-bold">{formatRupiah(t.nominal)}</div>
+                                <div className="text-[9px] text-emerald-600">{formatRupiah(t.lunas)}</div>
+                                <div className="text-[9px] text-rose-500">{formatRupiah(t.belum)}</div>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-muted-foreground">—</span>
+                            )}
+                          </td>
+                        ))}
+                        <td className="px-2 py-2 text-center sticky right-0 z-10 bg-muted/60 border-l">
+                          <div className="font-bold text-xs">{formatRupiah(matrixTotalSemua)}</div>
+                          <div className="text-[9px] text-emerald-600 leading-tight">
+                            Lunas {formatRupiah(matrixTotalLunas)}
+                          </div>
+                        </td>
+                      </tr>
+                    </tfoot>
                   </table>
                 </div>
               </>
@@ -833,11 +1140,16 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                 <Receipt className="h-10 w-10 mx-auto mb-2 opacity-40" />
                 Belum ada tagihan. Klik "Input Tagihan" atau "Generate Massal" untuk memulai.
               </div>
+            ) : visibleList.length === 0 ? (
+              <div className="text-center py-12 text-muted-foreground">
+                <Receipt className="h-10 w-10 mx-auto mb-2 opacity-40" />
+                Tidak ada tagihan di Gang {filterGang} untuk filter yang dipilih.
+              </div>
             ) : (
               <>
               {/* MOBILE: card per tagihan */}
               <div className="md:hidden space-y-2 max-h-[55vh] overflow-y-auto pr-1">
-                {list.map((t) => (
+                {visibleList.map((t) => (
                   <div key={t.id} className="rounded-xl border bg-card p-3 shadow-sm">
                     {/* Header: warga + status */}
                     <div className="flex items-start justify-between gap-2 mb-2">
@@ -924,7 +1236,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {list.map((t, i) => (
+                    {visibleList.map((t, i) => (
                       <TableRow key={t.id}>
                         <TableCell className="text-muted-foreground">{i + 1}</TableCell>
                         <TableCell>
@@ -1236,7 +1548,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
           <DialogHeader>
             <DialogTitle>Generate Tagihan Massal</DialogTitle>
             <DialogDescription>
-              Buat tagihan untuk semua warga aktif sekaligus. Warga yang sudah punya tagihan jenis+bulan sama akan dilewati.
+              Buat tagihan sekaligus — pilih <b>semua gang</b> atau <b>satu gang saja</b> (sesuai pembagian buku tagihan: D1/D2, D3/D4, dst). Warga yang sudah punya tagihan jenis+bulan sama akan dilewati.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleBulkGenerate} className="space-y-4">
@@ -1286,6 +1598,21 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
               </div>
             </div>
             <div className="space-y-2">
+              <Label htmlFor="bulkGang">Gang</Label>
+              <Select value={bulkForm.gang} onValueChange={(v) => setBulkForm({ ...bulkForm, gang: v })}>
+                <SelectTrigger id="bulkGang"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Semua Gang — semua warga aktif ({wargaList.filter(w => w.status === "aktif").length} warga)</SelectItem>
+                  {gangs.map(([g, n]) => (
+                    <SelectItem key={g} value={g}>Gang {g} — {n} warga aktif</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Pilih <b>satu gang</b> untuk membuat tagihan hanya untuk warga di gang tersebut — cocok kalau penagihan dikerjakan per koordinator gang.
+              </p>
+            </div>
+            <div className="space-y-2">
               <Label htmlFor="bulkKeterangan">Keterangan (opsional)</Label>
               <Textarea
                 id="bulkKeterangan"
@@ -1324,13 +1651,15 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
             {bulkForm.status === "lunas" ? (
               <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/40 p-3 text-xs text-emerald-700 dark:text-emerald-300">
                 <CheckCircle2 className="h-3.5 w-3.5 inline mr-1" />
-                Akan membuat <span className="font-bold">{wargaList.filter(w => w.status === "aktif").length} tagihan SUDAH LUNAS</span> dengan nominal {formatRupiah(Number(bulkForm.nominal) || 0)}/warga.
+                Akan membuat <span className="font-bold">{bulkTargets.length} tagihan SUDAH LUNAS</span>
+                {bulkForm.gang !== "all" && <> untuk <span className="font-bold">Gang {bulkForm.gang}</span></>} dengan nominal {formatRupiah(Number(bulkForm.nominal) || 0)}/warga.
                 Pembayaran otomatis masuk ke Kas Vilkar Kosambi Blok D (kategori: {bulkForm.jenisTagihan}).
               </div>
             ) : (
               <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 p-3 text-xs text-rose-700 dark:text-rose-300">
                 <XCircle className="h-3.5 w-3.5 inline mr-1" />
-                Akan membuat <span className="font-bold">{wargaList.filter(w => w.status === "aktif").length} tagihan BELUM BAYAR</span> dengan nominal {formatRupiah(Number(bulkForm.nominal) || 0)}/warga. Tandai lunas nanti via matriks/daftar.
+                Akan membuat <span className="font-bold">{bulkTargets.length} tagihan BELUM BAYAR</span>
+                {bulkForm.gang !== "all" && <> untuk <span className="font-bold">Gang {bulkForm.gang}</span></>} dengan nominal {formatRupiah(Number(bulkForm.nominal) || 0)}/warga. Tandai lunas nanti via matriks/daftar.
               </div>
             )}
             <DialogFooter>
@@ -1343,6 +1672,128 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Bulk Delete Dialog */}
+      <Dialog open={hapusOpen} onOpenChange={setHapusOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Hapus Tagihan Massal</DialogTitle>
+            <DialogDescription>
+              Menghapus tagihan yang sudah pernah dibuat (mis. hasil Generate Massal) — pilih <b>semua gang</b> atau <b>satu gang saja</b>. Hanya tagihan <b>BELUM BAYAR</b> yang dihapus; yang sudah lunas tidak tersentuh karena tercatat di kas.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-2">
+              <Label htmlFor="hapusJenis">Jenis Tagihan *</Label>
+              <Select
+                value={hapusForm.jenisTagihan}
+                onValueChange={(v) => setHapusForm({ ...hapusForm, jenisTagihan: v })}
+              >
+                <SelectTrigger id="hapusJenis"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {jenisList.map((j) => (
+                    <SelectItem key={j} value={j}>{j}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="hapusBulan">Bulan *</Label>
+              <Select value={hapusForm.bulan} onValueChange={(v) => setHapusForm({ ...hapusForm, bulan: v })}>
+                <SelectTrigger id="hapusBulan"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {BULAN_NAMA.map((b, i) => (
+                    <SelectItem key={i} value={String(i + 1)}>{b}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="hapusTahun">Tahun *</Label>
+              <Input
+                id="hapusTahun"
+                type="number"
+                min="2020"
+                max="2100"
+                value={hapusForm.tahun}
+                onChange={(e) => setHapusForm({ ...hapusForm, tahun: e.target.value })}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="hapusGang">Gang</Label>
+              <Select value={hapusForm.gang} onValueChange={(v) => setHapusForm({ ...hapusForm, gang: v })}>
+                <SelectTrigger id="hapusGang"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Semua Gang</SelectItem>
+                  {gangs.map(([g, n]) => (
+                    <SelectItem key={g} value={g}>Gang {g}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <div className="rounded-lg bg-rose-50 dark:bg-rose-950/40 p-3 text-xs text-rose-700 dark:text-rose-300">
+            {hapusLoading ? (
+              <span className="inline-flex items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Menghitung tagihan...
+              </span>
+            ) : hapusTargets.length === 0 ? (
+              <>
+                <XCircle className="h-3.5 w-3.5 inline mr-1" />
+                Tidak ada tagihan BELUM BAYAR yang cocok — tidak ada yang perlu dihapus.
+              </>
+            ) : (
+              <>
+                <Trash2 className="h-3.5 w-3.5 inline mr-1" />
+                Akan menghapus <span className="font-bold">{hapusTargets.length} tagihan BELUM BAYAR</span>
+                {hapusForm.gang !== "all" && <> milik <span className="font-bold">Gang {hapusForm.gang}</span></>} —
+                jenis {hapusForm.jenisTagihan}, {BULAN_NAMA[Number(hapusForm.bulan) - 1]} {hapusForm.tahun},
+                total {formatRupiah(hapusTotalNominal)}. Tindakan ini tidak bisa dibatalkan.
+              </>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setHapusOpen(false)}>Batal</Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={hapusLoading || hapusTargets.length === 0 || saving}
+              onClick={() => setHapusConfirmOpen(true)}
+              className="gap-1.5"
+            >
+              <Trash2 className="h-4 w-4" />
+              Hapus Sekarang
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Konfirmasi hapus massal */}
+      <AlertDialog open={hapusConfirmOpen} onOpenChange={setHapusConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Hapus {hapusTargets.length} Tagihan Belum Bayar?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {hapusForm.gang !== "all" ? `Gang ${hapusForm.gang} — ` : ""}
+              Jenis {hapusForm.jenisTagihan}, {BULAN_NAMA[Number(hapusForm.bulan) - 1]} {hapusForm.tahun}.
+              Semua tagihan belum bayar yang cocok akan dihapus permanen dan tidak bisa dikembalikan.
+              Tagihan yang sudah lunas tidak terpengaruh.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Batal</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleBulkDelete}
+              disabled={saving}
+              className="bg-rose-600 hover:bg-rose-700 focus-visible:ring-rose-600"
+            >
+              {saving ? "Menghapus..." : "Ya, Hapus"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Action confirm (bayar/batal) */}
       <AlertDialog open={!!actionTarget} onOpenChange={(o) => !o && setActionTarget(null)}>
