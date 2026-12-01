@@ -46,6 +46,19 @@ function gangOfWarga(w: { nik?: string | null; noRumah?: string | null }): strin
   return sec ? sec.label : `D${p.blok}`;
 }
 
+// ---- Potongan iuran ----
+// Potongan disimpan sebagai penanda [potongan:X] (X = 0-100) di Keterangan warga,
+// jadi tidak perlu kolom/skema database baru. 100 = bebas iuran, 1-99 = diskon, tanpa penanda = bayar penuh.
+function potonganDariKeterangan(keterangan?: string | null): number {
+  const m = /\[potongan:(\d{1,3})\]/.exec(keterangan || "");
+  if (!m) return 0;
+  return Math.max(0, Math.min(100, Number(m[1])));
+}
+
+function stripPotongan(keterangan?: string | null): string {
+  return (keterangan || "").replace(/\s*\[potongan:\d{1,3}\]/g, "").trim();
+}
+
 // GET /api/tagihan?year=&month=&jenis=&status=&wargaId=
 export async function GET(req: NextRequest) {
   try {
@@ -141,7 +154,7 @@ export async function POST(req: NextRequest) {
       const finalStatus = status === "lunas" ? "lunas" : "belum_bayar";
       const wargaList = await db.warga.findMany({
         where: onlyActive ? { status: "aktif" } : undefined,
-        select: { id: true, namaLengkap: true, nik: true, noRumah: true },
+        select: { id: true, namaLengkap: true, nik: true, noRumah: true, keterangan: true },
       });
       // Filter per gang (opsional): cocokkan label gang dari NIK/no. rumah
       const gangList = gang ? wargaList.filter((w) => gangOfWarga(w) === gang) : wargaList;
@@ -161,6 +174,16 @@ export async function POST(req: NextRequest) {
       const existingSet = new Set(existing.map((e) => e.wargaId));
       const toCreate = gangList.filter((w) => !existingSet.has(w.id));
 
+      // Potongan iuran dari penanda [potongan:X] di Keterangan warga:
+      // 100% (bebas iuran, mis. pengurus) -> dilewati, tagihan tidak dibuat; 1-99% -> nominal dikurangi.
+      const potonganWarga = (w: { keterangan?: string | null }) => potonganDariKeterangan(w.keterangan);
+      const bebasCount = toCreate.filter((w) => potonganWarga(w) >= 100).length;
+      const targetList = toCreate.filter((w) => potonganWarga(w) < 100);
+      const nominalEfektif = (w: { keterangan?: string | null }) =>
+        Math.round((Number(nominal) * (100 - potonganWarga(w))) / 100);
+      const ketPotongan = (w: { keterangan?: string | null }) =>
+        potonganWarga(w) > 0 ? ` (potongan ${potonganWarga(w)}%)` : "";
+
       if (toCreate.length === 0) {
         return NextResponse.json({
           success: true,
@@ -169,6 +192,14 @@ export async function POST(req: NextRequest) {
             : "Tagihan untuk jenis & bulan ini sudah ada untuk semua warga",
           created: 0,
           skipped: gangList.length,
+        });
+      }
+      if (targetList.length === 0) {
+        return NextResponse.json({
+          success: true,
+          message: `${bebasCount} warga bebas iuran (potongan 100%) — tidak ada tagihan yang perlu dibuat`,
+          created: 0,
+          skipped: toCreate.length,
         });
       }
 
@@ -181,14 +212,14 @@ export async function POST(req: NextRequest) {
           "Juli", "Agustus", "September", "Oktober", "November", "Desember",
         ][Number(bulan) - 1];
         const tanggalTrx = tanggalBayar || `${tahun}-${String(bulan).padStart(2, "0")}-01`;
-        for (const w of toCreate) {
+        for (const w of targetList) {
           const trx = await db.kasTransaction.create({
             data: {
               tanggal: tanggalTrx,
               jenis: "masuk",
               kategori: jenisTagihan,
-              jumlah: Number(nominal),
-              keterangan: `${jenisTagihan} ${bulanNama} ${tahun} - ${w.namaLengkap}`,
+              jumlah: nominalEfektif(w),
+              keterangan: `${jenisTagihan} ${bulanNama} ${tahun} - ${w.namaLengkap}${ketPotongan(w)}`,
               wargaId: w.id,
             },
           });
@@ -196,11 +227,11 @@ export async function POST(req: NextRequest) {
             data: {
               wargaId: w.id,
               jenisTagihan,
-              nominal: Number(nominal),
+              nominal: nominalEfektif(w),
               bulan: Number(bulan),
               tahun: Number(tahun),
               status: "lunas",
-              keterangan: keterangan || null,
+              keterangan: keterangan ? `${keterangan}${ketPotongan(w)}` : null,
               kasTrxId: trx.id,
             },
           });
@@ -208,13 +239,13 @@ export async function POST(req: NextRequest) {
         }
       } else {
         const result = await db.tagihan.createMany({
-          data: toCreate.map((w) => ({
+          data: targetList.map((w) => ({
             wargaId: w.id,
             jenisTagihan,
-            nominal: Number(nominal),
+            nominal: nominalEfektif(w),
             bulan: Number(bulan),
             tahun: Number(tahun),
-            keterangan: keterangan || null,
+            keterangan: keterangan ? `${keterangan}${ketPotongan(w)}` : null,
           })),
         });
         createdCount = result.count;
@@ -222,7 +253,7 @@ export async function POST(req: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        message: `${createdCount} tagihan berhasil dibuat${gang ? ` untuk Gang ${gang}` : ""} (${finalStatus === "lunas" ? "Sudah Lunas" : "Belum Bayar"})`,
+        message: `${createdCount} tagihan berhasil dibuat${gang ? ` untuk Gang ${gang}` : ""} (${finalStatus === "lunas" ? "Sudah Lunas" : "Belum Bayar"})${bebasCount > 0 ? ` · ${bebasCount} warga bebas iuran dilewati` : ""}`,
         created: createdCount,
         skipped: gangList.length - createdCount,
         status: finalStatus,
@@ -334,6 +365,54 @@ export async function DELETE(req: NextRequest) {
   } catch (e) {
     return NextResponse.json(
       { error: "Gagal menghapus tagihan", detail: String(e) },
+      { status: 500 }
+    );
+  }
+}
+
+// PATCH /api/tagihan?potongan=true — atur potongan iuran satu warga.
+// Potongan disimpan sebagai penanda [potongan:X] di Keterangan warga (tanpa skema/kolom baru):
+// 100 = bebas iuran (dilewati Generate Massal), 1-99 = nominal tagihan dikurangi X%, 0 = bayar penuh.
+export async function PATCH(req: NextRequest) {
+  try {
+    const role = await getRole(req);
+    if (role === "warga") {
+      return NextResponse.json({ error: "Akses ditolak. Login sebagai admin." }, { status: 403 });
+    }
+    const { searchParams } = new URL(req.url);
+    if (searchParams.get("potongan") !== "true") {
+      return NextResponse.json({ error: "Parameter potongan=true wajib" }, { status: 400 });
+    }
+    const body = await req.json();
+    const { wargaId, potonganPersen } = body;
+    if (!wargaId) {
+      return NextResponse.json({ error: "wargaId wajib diisi" }, { status: 400 });
+    }
+    const pot = Math.max(0, Math.min(100, Math.round(Number(potonganPersen) || 0)));
+    const warga = await db.warga.findUnique({ where: { id: wargaId } });
+    if (!warga) {
+      return NextResponse.json({ error: "Warga tidak ditemukan" }, { status: 404 });
+    }
+    const dasar = stripPotongan(warga.keterangan);
+    const keteranganBaru = pot > 0 ? `${dasar ? `${dasar} ` : ""}[potongan:${pot}]` : dasar;
+    const updated = await db.warga.update({
+      where: { id: wargaId },
+      data: { keterangan: keteranganBaru || null },
+    });
+    return NextResponse.json({
+      success: true,
+      potonganPersen: pot,
+      keterangan: updated.keterangan,
+      message:
+        pot >= 100
+          ? `${warga.namaLengkap} → bebas iuran (potongan 100%)`
+          : pot > 0
+          ? `${warga.namaLengkap} → potongan ${pot}%`
+          : `${warga.namaLengkap} → tanpa potongan (bayar penuh)`,
+    });
+  } catch (e) {
+    return NextResponse.json(
+      { error: "Gagal menyimpan potongan", detail: String(e) },
       { status: 500 }
     );
   }
