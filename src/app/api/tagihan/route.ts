@@ -271,3 +271,70 @@ export async function POST(req: NextRequest) {
     );
   }
 }
+
+// DELETE /api/tagihan?bulk=true - hapus massal tagihan BELUM BAYAR (semua gang atau per gang)
+// Tagihan lunas TIDAK dihapus lewat sini karena pembayarannya sudah tercatat di kas —
+// untuk tagihan lunas gunakan "Batalkan Pembayaran" per tagihan di matriks/daftar.
+export async function DELETE(req: NextRequest) {
+  try {
+    const role = await getRole(req);
+    if (role === "warga") {
+      return NextResponse.json({ error: "Akses ditolak. Login sebagai admin." }, { status: 403 });
+    }
+    const { searchParams } = new URL(req.url);
+    const bulk = searchParams.get("bulk") === "true";
+    const body = await req.json();
+
+    if (bulk) {
+      // Hapus massal — semua gang atau satu gang saja (mis. "D3/D4")
+      const { jenisTagihan, bulan, tahun, gang } = body;
+      if (!jenisTagihan || !bulan || !tahun) {
+        return NextResponse.json(
+          { error: "jenisTagihan, bulan, tahun wajib diisi" },
+          { status: 400 }
+        );
+      }
+      if (gang !== undefined && gang !== null && typeof gang !== "string") {
+        return NextResponse.json({ error: "Parameter gang tidak valid" }, { status: 400 });
+      }
+      // Peta warga -> gang. Pakai SEMUA warga (bukan hanya aktif): tagihan lama bisa
+      // milik warga yang sudah pindah/meninggal sehingga ikut terbersihkan.
+      const wargaList = await db.warga.findMany({
+        select: { id: true, nik: true, noRumah: true },
+      });
+      const gangList = gang ? wargaList.filter((w) => gangOfWarga(w) === gang) : wargaList;
+      if (gang && gangList.length === 0) {
+        return NextResponse.json({
+          success: true,
+          message: `Tidak ada warga di Gang ${gang} — tidak ada yang dihapus`,
+          deleted: 0,
+        });
+      }
+      // HANYA belum_bayar: yang lunas sudah masuk kas, tidak boleh hilang
+      const result = await db.tagihan.deleteMany({
+        where: {
+          jenisTagihan,
+          bulan: Number(bulan),
+          tahun: Number(tahun),
+          status: "belum_bayar",
+          wargaId: { in: gangList.map((w) => w.id) },
+        },
+      });
+      return NextResponse.json({
+        success: true,
+        message: `${result.count} tagihan belum bayar berhasil dihapus${gang ? ` untuk Gang ${gang}` : ""}`,
+        deleted: result.count,
+      });
+    }
+
+    return NextResponse.json(
+      { error: "Untuk hapus satu tagihan gunakan DELETE /api/tagihan/[id]" },
+      { status: 400 }
+    );
+  } catch (e) {
+    return NextResponse.json(
+      { error: "Gagal menghapus tagihan", detail: String(e) },
+      { status: 500 }
+    );
+  }
+}
