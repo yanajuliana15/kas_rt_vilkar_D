@@ -144,6 +144,29 @@ function waNumber(noHp?: string | null): string | null {
   return digits;
 }
 
+// Hitung ulang nominal satu tagihan belum bayar sesuai perubahan potongan:
+// - harga dasar ("asli") diambil dari penanda [asli:N] di keterangan tagihan;
+//   kalau belum ada penanda, dihitung balik dari nominal sekarang + potongan lama
+// - potonganBaru 1-99 => nominal dikurangi; 0 => kembali ke nominal penuh;
+//   100 => nominal 0 (barisnya sendiri dihapus lewat sinkronNominalWarga)
+function hitungNominalPotongan(
+  nominal: number,
+  keterangan: string | null | undefined,
+  potonganLama: number,
+  potonganBaru: number
+): { nominal: number; keterangan: string | null } {
+  const m = /\[asli:(\d+)\]/.exec(keterangan || "");
+  const asli = m
+    ? Number(m[1])
+    : potonganLama > 0
+    ? Math.round(nominal / (1 - potonganLama / 100))
+    : nominal;
+  const ketBersih = (keterangan || "").replace(/\s*\[asli:\d+\]/g, "").trim();
+  if (potonganBaru <= 0) return { nominal: asli, keterangan: ketBersih || null };
+  const nominalBaru = potonganBaru >= 100 ? 0 : Math.round(asli * (1 - potonganBaru / 100));
+  return { nominal: nominalBaru, keterangan: ketBersih ? `${ketBersih} [asli:${asli}]` : `[asli:${asli}]` };
+}
+
 interface RekapWarga {
   warga: Warga;
   potongan: number;
@@ -288,6 +311,45 @@ function TidakBayarSection() {
       .sort((a, b) => b.potongan - a.potongan || a.warga.namaLengkap.localeCompare(b.warga.namaLengkap));
   }, [rekap, search, filterGang, potFilter]);
 
+  // Sesuaikan nominal semua tagihan BELUM BAYAR warga ini (tahun aktif) mengikuti potongan,
+  // supaya total tertunggak langsung ikut sesuai. Bebas iuran (100%) => tagihan belum bayar
+  // dihapus (setara perilaku Generate Massal yang melewati warga bebas iuran). Lunas tidak disentuh.
+  async function sinkronNominalWarga(wargaId: string, potonganLama: number, potonganBaru: number): Promise<number> {
+    const res = await fetch(`/api/tagihan?year=${year}&wargaId=${wargaId}&status=belum_bayar`);
+    const j = await res.json();
+    const targets: Tagihan[] = j.data || [];
+    let n = 0;
+    await Promise.all(
+      targets.map(async (t) => {
+        try {
+          if (potonganBaru >= 100) {
+            const r2 = await authFetch(`/api/tagihan/${t.id}`, { method: "DELETE" });
+            if (r2.ok) n++;
+            return;
+          }
+          const hit = hitungNominalPotongan(t.nominal, t.keterangan, potonganLama, potonganBaru);
+          if (hit.nominal === t.nominal && (hit.keterangan || "") === (t.keterangan || "")) return;
+          const r2 = await authFetch(`/api/tagihan/${t.id}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              wargaId: t.wargaId,
+              jenisTagihan: t.jenisTagihan,
+              nominal: hit.nominal,
+              bulan: t.bulan,
+              tahun: t.tahun,
+              keterangan: hit.keterangan || "",
+            }),
+          });
+          if (r2.ok) n++;
+        } catch {
+          // baris yang gagal dibiarkan; jumlah yang berhasil dilaporkan di toast
+        }
+      })
+    );
+    return n;
+  }
+
   // ---- Simpan potongan satu warga (PATCH /api/tagihan?potongan=true) ----
   async function simpanPotongan(r: RekapWarga) {
     const raw = potonganDraft[r.warga.id] ?? String(r.potongan);
@@ -296,6 +358,7 @@ function TidakBayarSection() {
       toast({ title: "Input tidak valid", description: "Masukkan angka 0-100", variant: "destructive" });
       return;
     }
+    const potonganLama = r.potongan;
     setPotonganSavingId(r.warga.id);
     try {
       const res = await authFetch("/api/tagihan?potongan=true", {
@@ -305,12 +368,20 @@ function TidakBayarSection() {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Gagal menyimpan potongan");
+      // Hitung ulang nominal tagihan belum bayar warga ini supaya total ikut sesuai potongan
+      const nSync = await sinkronNominalWarga(r.warga.id, potonganLama, pot);
       // Update keterangan warga di list lokal supaya UI langsung berubah
       setWargaList((prev) =>
         prev.map((w) => (w.id === r.warga.id ? { ...w, keterangan: json.keterangan ?? null } : w))
       );
       setPotonganDraft((prev) => ({ ...prev, [r.warga.id]: String(pot) }));
-      toast({ title: "Potongan tersimpan", description: json.message || `${r.warga.namaLengkap} → potongan ${pot}%` });
+      fetchData();
+      toast({
+        title: "Potongan tersimpan",
+        description:
+          (json.message || `${r.warga.namaLengkap} → potongan ${pot}%`) +
+          (nSync > 0 ? ` — ${nSync} tagihan belum bayar disesuaikan` : ""),
+      });
     } catch (err) {
       toast({
         title: "Gagal menyimpan potongan",
