@@ -171,6 +171,29 @@ function PotonganBadge({ potongan }: { potongan: number }) {
   return null;
 }
 
+// Hitung ulang nominal satu tagihan belum bayar sesuai perubahan potongan:
+// - harga dasar ("asli") diambil dari penanda [asli:N] di keterangan tagihan;
+//   kalau belum ada penanda, dihitung balik dari nominal sekarang + potongan lama
+// - potonganBaru 1-99 => nominal dikurangi; 0 => kembali ke nominal penuh;
+//   100 => nominal 0 (barisnya sendiri dihapus lewat sinkronNominalWarga)
+function hitungNominalPotongan(
+  nominal: number,
+  keterangan: string | null | undefined,
+  potonganLama: number,
+  potonganBaru: number
+): { nominal: number; keterangan: string | null } {
+  const m = /\[asli:(\d+)\]/.exec(keterangan || "");
+  const asli = m
+    ? Number(m[1])
+    : potonganLama > 0
+    ? Math.round(nominal / (1 - potonganLama / 100))
+    : nominal;
+  const ketBersih = (keterangan || "").replace(/\s*\[asli:\d+\]/g, "").trim();
+  if (potonganBaru <= 0) return { nominal: asli, keterangan: ketBersih || null };
+  const nominalBaru = potonganBaru >= 100 ? 0 : Math.round(asli * (1 - potonganBaru / 100));
+  return { nominal: nominalBaru, keterangan: ketBersih ? `${ketBersih} [asli:${asli}]` : `[asli:${asli}]` };
+}
+
 export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   const [list, setList] = useState<Tagihan[]>([]);
   const [stats, setStats] = useState<TagihanStats | null>(null);
@@ -601,10 +624,50 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   }).length;
   const bulkCreateCount = bulkTargets.length - bulkBebasCount;
 
+  // Sesuaikan nominal semua tagihan BELUM BAYAR warga ini (tahun aktif) mengikuti potongan,
+  // supaya total tagihan langsung ikut sesuai. Bebas iuran (100%) => tagihan belum bayar dihapus
+  // (setara perilaku Generate Massal yang melewati warga bebas iuran). Tagihan lunas tidak disentuh.
+  async function sinkronNominalWarga(wargaId: string, potonganLama: number, potonganBaru: number): Promise<number> {
+    const res = await fetch(`/api/tagihan?year=${year}&wargaId=${wargaId}&status=belum_bayar`);
+    const j = await res.json();
+    const targets: Tagihan[] = j.data || [];
+    let n = 0;
+    await Promise.all(
+      targets.map(async (t) => {
+        try {
+          if (potonganBaru >= 100) {
+            const r2 = await authFetch(`/api/tagihan/${t.id}`, { method: "DELETE" });
+            if (r2.ok) n++;
+            return;
+          }
+          const hit = hitungNominalPotongan(t.nominal, t.keterangan, potonganLama, potonganBaru);
+          if (hit.nominal === t.nominal && (hit.keterangan || "") === (t.keterangan || "")) return;
+          const r2 = await authFetch(`/api/tagihan/${t.id}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              wargaId: t.wargaId,
+              jenisTagihan: t.jenisTagihan,
+              nominal: hit.nominal,
+              bulan: t.bulan,
+              tahun: t.tahun,
+              keterangan: hit.keterangan || "",
+            }),
+          });
+          if (r2.ok) n++;
+        } catch {
+          // baris yang gagal dibiarkan; jumlah yang berhasil dilaporkan di toast
+        }
+      })
+    );
+    return n;
+  }
+
   // Simpan potongan satu warga (PATCH /api/tagihan?potongan=true — tersimpan di Keterangan warga)
   async function simpanPotongan(w: Warga) {
     const raw = potonganDraft[w.id] ?? String(potonganOf(w));
     const pot = Math.max(0, Math.min(100, Math.round(Number(raw) || 0)));
+    const potonganLama = potonganOf(w);
     setPotonganSavingId(w.id);
     try {
       const res = await authFetch("/api/tagihan?potongan=true", {
@@ -614,11 +677,18 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Gagal menyimpan potongan");
+      // Hitung ulang nominal tagihan belum bayar warga ini supaya semua total ikut sesuai potongan
+      const nSync = await sinkronNominalWarga(w.id, potonganLama, pot);
       setWargaList((prev) =>
         prev.map((x) => (x.id === w.id ? { ...x, keterangan: json.keterangan } : x))
       );
       setPotonganDraft((prev) => ({ ...prev, [w.id]: String(pot) }));
-      toast({ title: "Tersimpan", description: json.message });
+      fetchList();
+      onRefresh?.();
+      toast({
+        title: "Tersimpan",
+        description: `${json.message}${nSync > 0 ? ` — ${nSync} tagihan belum bayar disesuaikan` : ""}`,
+      });
     } catch (err) {
       toast({
         title: "Gagal",
