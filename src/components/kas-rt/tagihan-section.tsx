@@ -171,23 +171,18 @@ function PotonganBadge({ potongan }: { potongan: number }) {
   return null;
 }
 
-// Hitung ulang nominal satu tagihan belum bayar sesuai perubahan potongan:
+// Hitung ulang nominal satu tagihan belum bayar sesuai potongan:
 // - harga dasar ("asli") diambil dari penanda [asli:N] di keterangan tagihan;
-//   kalau belum ada penanda, dihitung balik dari nominal sekarang + potongan lama
+//   baris TANPA penanda dianggap belum pernah dipotong (nominalnya = harga penuh)
 // - potonganBaru 1-99 => nominal dikurangi; 0 => kembali ke nominal penuh;
 //   100 => nominal 0 (barisnya sendiri dihapus lewat sinkronNominalWarga)
 function hitungNominalPotongan(
   nominal: number,
   keterangan: string | null | undefined,
-  potonganLama: number,
   potonganBaru: number
 ): { nominal: number; keterangan: string | null } {
   const m = /\[asli:(\d+)\]/.exec(keterangan || "");
-  const asli = m
-    ? Number(m[1])
-    : potonganLama > 0
-    ? Math.round(nominal / (1 - potonganLama / 100))
-    : nominal;
+  const asli = m ? Number(m[1]) : nominal;
   const ketBersih = (keterangan || "").replace(/\s*\[asli:\d+\]/g, "").trim();
   if (potonganBaru <= 0) return { nominal: asli, keterangan: ketBersih || null };
   const nominalBaru = potonganBaru >= 100 ? 0 : Math.round(asli * (1 - potonganBaru / 100));
@@ -226,6 +221,8 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   const [potonganSearch, setPotonganSearch] = useState("");
   const [potonganDraft, setPotonganDraft] = useState<Record<string, string>>({});
   const [potonganSavingId, setPotonganSavingId] = useState<string | null>(null);
+  const [syncAllOpen, setSyncAllOpen] = useState(false);
+  const [syncAllRunning, setSyncAllRunning] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [actionTarget, setActionTarget] = useState<{ tagihan: Tagihan; action: "bayar" | "batal" } | null>(null);
@@ -627,7 +624,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   // Sesuaikan nominal semua tagihan BELUM BAYAR warga ini (tahun aktif) mengikuti potongan,
   // supaya total tagihan langsung ikut sesuai. Bebas iuran (100%) => tagihan belum bayar dihapus
   // (setara perilaku Generate Massal yang melewati warga bebas iuran). Tagihan lunas tidak disentuh.
-  async function sinkronNominalWarga(wargaId: string, potonganLama: number, potonganBaru: number): Promise<number> {
+  async function sinkronNominalWarga(wargaId: string, potonganBaru: number): Promise<number> {
     const res = await fetch(`/api/tagihan?year=${year}&wargaId=${wargaId}&status=belum_bayar`);
     const j = await res.json();
     const targets: Tagihan[] = j.data || [];
@@ -640,7 +637,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
             if (r2.ok) n++;
             return;
           }
-          const hit = hitungNominalPotongan(t.nominal, t.keterangan, potonganLama, potonganBaru);
+          const hit = hitungNominalPotongan(t.nominal, t.keterangan, potonganBaru);
           if (hit.nominal === t.nominal && (hit.keterangan || "") === (t.keterangan || "")) return;
           const r2 = await authFetch(`/api/tagihan/${t.id}`, {
             method: "PUT",
@@ -663,11 +660,21 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
     return n;
   }
 
+  // Terapkan potongan yang sudah tersimpan ke SEMUA tagihan belum bayar (semua warga berpotongan,
+  // tahun aktif). Dipakai sekali setelah memasang fitur ini agar total tagihan langsung sesuai potongan.
+  async function terapkanSemuaPotongan(): Promise<number> {
+    const targets = wargaList.filter((w) => potonganOf(w) > 0);
+    let total = 0;
+    for (const w of targets) {
+      total += await sinkronNominalWarga(w.id, potonganOf(w));
+    }
+    return total;
+  }
+
   // Simpan potongan satu warga (PATCH /api/tagihan?potongan=true — tersimpan di Keterangan warga)
   async function simpanPotongan(w: Warga) {
     const raw = potonganDraft[w.id] ?? String(potonganOf(w));
     const pot = Math.max(0, Math.min(100, Math.round(Number(raw) || 0)));
-    const potonganLama = potonganOf(w);
     setPotonganSavingId(w.id);
     try {
       const res = await authFetch("/api/tagihan?potongan=true", {
@@ -678,7 +685,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Gagal menyimpan potongan");
       // Hitung ulang nominal tagihan belum bayar warga ini supaya semua total ikut sesuai potongan
-      const nSync = await sinkronNominalWarga(w.id, potonganLama, pot);
+      const nSync = await sinkronNominalWarga(w.id, pot);
       setWargaList((prev) =>
         prev.map((x) => (x.id === w.id ? { ...x, keterangan: json.keterangan } : x))
       );
@@ -2052,6 +2059,72 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
               tagihan dikurangi, <b>0</b> = bayar penuh. Tersimpan sebagai penanda di kolom Keterangan warga.
             </DialogDescription>
           </DialogHeader>
+
+          {/* Terapkan potongan tersimpan ke tagihan lama yang belum disesuaikan */}
+          <div className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2">
+            <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+              Tagihan belum bayar yang dibuat <b>sebelum</b> potongan diatur masih bernominal penuh. Klik untuk
+              menyesuaikan <b>semua tagihan BELUM BAYAR</b> warga berpotongan pada tahun {year}: potongan 1–99%
+              mengurangi nominal, <b>100% (bebas iuran) menghapus</b> tagihan belum bayarnya — total per gang &amp;
+              total semua langsung sesuai. Tagihan lunas tidak disentuh.
+            </p>
+            <Button
+              size="sm"
+              onClick={() => setSyncAllOpen(true)}
+              disabled={syncAllRunning}
+              className="w-full gap-1.5 bg-amber-500 hover:bg-amber-600 text-white"
+            >
+              {syncAllRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+              Terapkan Potongan ke Tagihan ({wargaList.filter((w) => potonganOf(w) > 0).length} warga)
+            </Button>
+            <AlertDialog open={syncAllOpen} onOpenChange={setSyncAllOpen}>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Terapkan potongan ke tagihan?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    Semua tagihan BELUM BAYAR milik {wargaList.filter((w) => potonganOf(w) > 0).length} warga
+                    berpotongan pada tahun {year} akan disesuaikan: potongan 1–99% mengurangi nominal, 100%
+                    (bebas iuran) menghapus tagihan belum bayarnya. Tagihan yang sudah lunas tidak terpengaruh.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={syncAllRunning}>Batal</AlertDialogCancel>
+                  <AlertDialogAction
+                    disabled={syncAllRunning}
+                    className="bg-amber-500 hover:bg-amber-600 text-white"
+                    onClick={async (e) => {
+                      e.preventDefault();
+                      setSyncAllRunning(true);
+                      try {
+                        const n = await terapkanSemuaPotongan();
+                        fetchList();
+                        onRefresh?.();
+                        toast({
+                          title: "Potongan diterapkan",
+                          description:
+                            n > 0
+                              ? `${n} tagihan belum bayar disesuaikan/dihapus — total tagihan kini sesuai potongan`
+                              : "Tidak ada tagihan yang perlu diubah",
+                        });
+                        setSyncAllOpen(false);
+                      } catch (err) {
+                        toast({
+                          title: "Gagal",
+                          description: err instanceof Error ? err.message : "Terjadi kesalahan",
+                          variant: "destructive",
+                        });
+                      } finally {
+                        setSyncAllRunning(false);
+                      }
+                    }}
+                  >
+                    {syncAllRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : "Ya, Terapkan"}
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </div>
+
           <Input
             placeholder="Cari nama / NIK / gang..."
             value={potonganSearch}
