@@ -152,6 +152,25 @@ function gangOf(warga?: { nik?: string | null; noRumah?: string | null } | null)
   return sec ? sec.label : `D${p.blok}`;
 }
 
+// Badge penanda potongan iuran / bebas iuran warga (tampil di daftar & matriks tagihan)
+function PotonganBadge({ potongan }: { potongan: number }) {
+  if (potongan >= 100) {
+    return (
+      <span className="ml-1 inline-block rounded px-1 py-px text-[9px] font-bold bg-amber-500 text-white align-middle">
+        BEBAS
+      </span>
+    );
+  }
+  if (potongan > 0) {
+    return (
+      <span className="ml-1 inline-block rounded px-1 py-px text-[9px] font-bold border border-amber-500 text-amber-600 dark:text-amber-400 align-middle">
+        -{potongan}%
+      </span>
+    );
+  }
+  return null;
+}
+
 export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   const [list, setList] = useState<Tagihan[]>([]);
   const [stats, setStats] = useState<TagihanStats | null>(null);
@@ -567,6 +586,13 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
     if (!m) return 0;
     return Math.max(0, Math.min(100, Number(m[1])));
   }, []);
+
+  // Potongan per warga berdasarkan ID (untuk penanda di daftar tagihan)
+  const potonganById = useMemo(() => {
+    const m = new Map<string, number>();
+    wargaList.forEach((w) => m.set(w.id, potonganOf(w)));
+    return m;
+  }, [wargaList, potonganOf]);
 
   const bulkBebasCount = bulkTargets.filter((w) => potonganOf(w) >= 100).length;
   const bulkPotonganCount = bulkTargets.filter((w) => {
@@ -1035,6 +1061,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                               {row.warga.kepalaKeluarga && (
                                 <Badge variant="secondary" className="ml-1 text-[9px] py-0 align-middle">KK</Badge>
                               )}
+                              <PotonganBadge potongan={potonganOf(row.warga)} />
                             </div>
                             <div className="text-[11px] text-muted-foreground truncate">
                               {row.warga.noRumah ? `Rumah ${row.warga.noRumah}` : row.warga.nik}
@@ -1122,6 +1149,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                                 {row.warga.kepalaKeluarga && (
                                   <Badge variant="secondary" className="ml-1 text-[9px] py-0">KK</Badge>
                                 )}
+                                <PotonganBadge potongan={potonganOf(row.warga)} />
                               </div>
                               <div className="text-[10px] text-muted-foreground">
                                 {row.warga.noRumah ? `Rumah ${row.warga.noRumah}` : row.warga.nik}
@@ -1221,7 +1249,10 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                     {/* Header: warga + status */}
                     <div className="flex items-start justify-between gap-2 mb-2">
                       <div className="min-w-0 flex-1">
-                        <div className="font-semibold text-sm truncate">{t.warga?.namaLengkap || "—"}</div>
+                        <div className="font-semibold text-sm truncate">
+                          {t.warga?.namaLengkap || "—"}
+                          <PotonganBadge potongan={potonganById.get(t.wargaId) ?? 0} />
+                        </div>
                         <div className="text-[10px] text-muted-foreground truncate">{t.warga?.nik}</div>
                       </div>
                       {t.status === "lunas" ? (
@@ -1307,7 +1338,10 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                       <TableRow key={t.id}>
                         <TableCell className="text-muted-foreground">{i + 1}</TableCell>
                         <TableCell>
-                          <div className="font-medium">{t.warga?.namaLengkap || "—"}</div>
+                          <div className="font-medium">
+                            {t.warga?.namaLengkap || "—"}
+                            <PotonganBadge potongan={potonganById.get(t.wargaId) ?? 0} />
+                          </div>
                           <div className="text-xs text-muted-foreground">{t.warga?.nik}</div>
                         </TableCell>
                         <TableCell>
