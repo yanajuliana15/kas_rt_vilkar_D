@@ -17,8 +17,8 @@ const GANG_SECTIONS: { label: string; blok: number; min: number; max: number }[]
   { label: "D6/D7", blok: 7, min: 1, max: 16 },
   { label: "D7/D8", blok: 7, min: 17, max: 32 },
   { label: "D7/D8", blok: 8, min: 1, max: 12 },
-  { label: "D7/D8", blok: 8, min: 24, max: 35 },
-  { label: "D7/D8", blok: 9, min: 1, max: 14 },
+  { label: "D8/D9", blok: 8, min: 24, max: 35 },
+  { label: "D8/D9", blok: 9, min: 1, max: 14 },
   { label: "D10", blok: 10, min: 1, max: 999 },
   { label: "D11", blok: 11, min: 1, max: 999 },
 ];
