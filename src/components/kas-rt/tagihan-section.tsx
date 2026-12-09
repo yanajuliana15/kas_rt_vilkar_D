@@ -23,7 +23,7 @@ import {
   Loader2,
   FileDown,
   Percent,
-  RefreshCW,
+  RefreshCw,
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
