@@ -234,6 +234,10 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   });
   const [lunasList, setLunasList] = useState<Tagihan[]>([]);
   const [lunasLoading, setLunasLoading] = useState(false);
+
+  // === Tampilan HP: mode "Per Bulan" (pilih bulan, tandai tiap warga — paling gampang) atau "Setahun" ===
+  const [mobileView, setMobileView] = useState<"bulan" | "tahun">("bulan");
+  const [mobileMonth, setMobileMonth] = useState<number>(new Date().getMonth() + 1);
   const [syncAllOpen, setSyncAllOpen] = useState(false);
   const [syncAllRunning, setSyncAllRunning] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -925,7 +929,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   return (
     <div className="space-y-4">
       {/* Summary cards */}
-      <div className="grid gap-4 md:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 md:gap-4 md:grid-cols-4">
         <Card className="card-lift relative overflow-hidden border-0 shadow-lg shadow-violet-500/20">
           <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-violet-500 to-purple-600" />
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
@@ -1002,7 +1006,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
               <Button variant="outline" size="sm" onClick={handleExportExcel} disabled={exporting} className="gap-1.5">
                 {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileDown className="h-4 w-4" />}
                 <span className="hidden sm:inline">Export Tagihan</span>
-                <span className="sm:hidden">Tagihan</span>
+                <span className="sm:hidden">Export</span>
               </Button>
               <Button variant="outline" size="sm" onClick={() => setJenisDialogOpen(true)} className="gap-1.5">
                 <Tags className="h-4 w-4" />
@@ -1012,7 +1016,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
               <Button variant="outline" size="sm" onClick={() => setBulkOpen(true)} className="gap-1.5">
                 <Zap className="h-4 w-4" />
                 <span className="hidden sm:inline">Generate Massal</span>
-                <span className="sm:hidden">Massal</span>
+                <span className="sm:hidden">Generate</span>
               </Button>
               <Button
                 variant="outline"
@@ -1215,8 +1219,120 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                     </div>
                   </div>
                 </div>
-                {/* MOBILE: card per warga, 12 bulan grid 4x3 */}
+                {/* MOBILE: pilih mode tampilan */}
+                <div className="md:hidden flex items-center justify-between gap-2 mb-2">
+                  <div className="text-xs font-medium text-muted-foreground">Pilih bulan, lalu ketuk warga</div>
+                  <Tabs value={mobileView} onValueChange={(v) => setMobileView(v as "bulan" | "tahun")}>
+                    <TabsList className="h-8">
+                      <TabsTrigger value="bulan" className="text-[11px] px-2.5">Per Bulan</TabsTrigger>
+                      <TabsTrigger value="tahun" className="text-[11px] px-2.5">Setahun</TabsTrigger>
+                    </TabsList>
+                  </Tabs>
+                </div>
+                {/* MOBILE mode PER BULAN: satu bulan saja, satu baris = satu warga, tombol besar */}
+                {mobileView === "bulan" && (
                 <div className="md:hidden space-y-2">
+                  {/* Pemilih bulan: chips geser, angka jumlah tagihan ikut tampil */}
+                  <div className="flex gap-1.5 overflow-x-auto pb-1 scrollbar-thin">
+                    {BULAN_NAMA.map((b, i) => {
+                      const mt = matrixTotals[i];
+                      const active = mobileMonth === i + 1;
+                      return (
+                        <button
+                          key={b}
+                          onClick={() => setMobileMonth(i + 1)}
+                          className={`flex-shrink-0 rounded-lg border px-3 py-2 text-center transition-all active:scale-95 ${
+                            active
+                              ? "bg-violet-600 text-white border-violet-600 shadow-md"
+                              : mt && mt.nominal > 0
+                              ? "bg-background text-foreground"
+                              : "bg-muted/40 text-muted-foreground"
+                          }`}
+                        >
+                          <div className="text-[11px] font-semibold">{b.slice(0, 3)}</div>
+                          {mt && mt.nominal > 0 && (
+                            <div className={`text-[9px] leading-tight ${active ? "text-white/80" : "text-muted-foreground"}`}>
+                              {mt.count} tagihan
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {/* Ringkasan bulan terpilih */}
+                  {(() => {
+                    const mt = matrixTotals[mobileMonth - 1];
+                    if (!mt || mt.nominal === 0) {
+                      return (
+                        <div className="rounded-lg bg-muted/40 p-3 text-xs text-muted-foreground">
+                          Belum ada tagihan {BULAN_NAMA[mobileMonth - 1]} {year}
+                          {filterGang !== "all" ? ` untuk Gang ${filterGang}` : ""} — buat dulu lewat tombol "Generate".
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="rounded-lg border bg-card p-3 text-xs flex flex-wrap items-center justify-between gap-1">
+                        <span className="font-semibold">{BULAN_NAMA[mobileMonth - 1]} {year}</span>
+                        <span className="text-muted-foreground">
+                          Lunas <span className="font-bold text-emerald-600">{formatRupiah(mt.lunas)}</span>
+                          {" "}dari {formatRupiah(mt.nominal)} ({mt.count} warga)
+                        </span>
+                      </div>
+                    );
+                  })()}
+                  {/* Daftar warga bulan terpilih: ketuk tombol besar di kanan untuk lunasi / batalkan */}
+                  {matrixData.map((row) => {
+                    const t = row.months[mobileMonth - 1]?.tagihan;
+                    const isCur = new Date().getMonth() + 1 === mobileMonth && new Date().getFullYear() === year;
+                    return (
+                      <div key={row.warga.id} className="rounded-xl border bg-card px-3 py-2.5 shadow-sm flex items-center gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold text-sm truncate">
+                            {row.warga.namaLengkap}
+                            {row.warga.kepalaKeluarga && (
+                              <Badge variant="secondary" className="ml-1 text-[9px] py-0 align-middle">KK</Badge>
+                            )}
+                            <PotonganBadge potongan={potonganOf(row.warga)} />
+                          </div>
+                          <div className="text-[11px] text-muted-foreground">
+                            {row.warga.noRumah ? `Rumah ${row.warga.noRumah}` : row.warga.nik} · lunas {row.paid}/12 bulan
+                          </div>
+                        </div>
+                        {t ? (
+                          <button
+                            onClick={() => setActionTarget({ tagihan: t, action: t.status === "lunas" ? "batal" : "bayar" })}
+                            title={`${row.warga.namaLengkap} - ${BULAN_NAMA[mobileMonth - 1]} ${year} - ${
+                              t.status === "lunas" ? `Lunas (${formatRupiah(t.nominal)}). Ketuk untuk batalkan.` : `Belum bayar (${formatRupiah(t.nominal)}). Ketuk untuk lunasi.`
+                            }`}
+                            className={`flex-shrink-0 rounded-lg px-3 py-2.5 text-xs font-bold transition-all active:scale-95 min-w-[104px] text-center ${
+                              t.status === "lunas"
+                                ? "bg-emerald-500 hover:bg-emerald-600 text-white shadow-sm"
+                                : isCur
+                                ? "bg-rose-500 hover:bg-rose-600 text-white shadow-sm"
+                                : "bg-rose-100 dark:bg-rose-950 hover:bg-rose-200 dark:hover:bg-rose-900 text-rose-600 dark:text-rose-400 ring-1 ring-rose-300"
+                            }`}
+                          >
+                            {t.status === "lunas" ? (
+                              <span className="inline-flex items-center gap-1"><CheckCircle2 className="h-3.5 w-3.5" />LUNAS</span>
+                            ) : (
+                              "TANDAI LUNAS"
+                            )}
+                            <div className={`text-[9px] font-medium leading-tight ${t.status === "lunas" ? "text-white/80" : "opacity-70"}`}>
+                              {formatRupiah(t.nominal)}
+                            </div>
+                          </button>
+                        ) : (
+                          <span className="flex-shrink-0 rounded-lg bg-muted/50 text-muted-foreground px-3 py-2.5 text-xs min-w-[104px] text-center">
+                            Tidak ada
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                )}
+                {/* MOBILE mode SETAHUN: card per warga, 12 bulan grid 4x3 */}
+                {mobileView === "tahun" && <div className="md:hidden space-y-2">
                   {matrixData.map((row) => {
                     return (
                       <div
@@ -1287,7 +1403,7 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                       </div>
                     );
                   })}
-                </div>
+                </div>}
 
                 {/* DESKTOP: keep horizontal scroll table */}
                 <div className="hidden md:block overflow-x-auto rounded-lg border scrollbar-thin">
