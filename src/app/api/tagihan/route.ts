@@ -139,6 +139,71 @@ export async function POST(req: NextRequest) {
     const bulk = searchParams.get("bulk") === "true";
     const body = await req.json();
 
+    // POST /api/tagihan?bulk_lunas=true — tandai semua tagihan BELUM BAYAR (per gang / semua)
+    // sebagai lunas + buat transaksi kas masuk otomatis untuk masing-masing (kas langsung bertambah).
+    if (searchParams.get("bulk_lunas") === "true") {
+      const { jenisTagihan, bulan, tahun, gang, tanggalBayar } = body;
+      if (!jenisTagihan || !bulan || !tahun) {
+        return NextResponse.json(
+          { error: "jenisTagihan, bulan, tahun wajib diisi" },
+          { status: 400 }
+        );
+      }
+      if (gang !== undefined && gang !== null && typeof gang !== "string") {
+        return NextResponse.json({ error: "Parameter gang tidak valid" }, { status: 400 });
+      }
+      const target = await db.tagihan.findMany({
+        where: {
+          jenisTagihan,
+          bulan: Number(bulan),
+          tahun: Number(tahun),
+          status: "belum_bayar",
+          kasTrxId: null,
+        },
+        include: { warga: { select: { id: true, namaLengkap: true, nik: true, noRumah: true } } },
+      });
+      const list = gang ? target.filter((t) => gangOfWarga(t.warga) === gang) : target;
+      if (list.length === 0) {
+        return NextResponse.json({
+          success: true,
+          message: gang
+            ? `Tidak ada tagihan belum bayar untuk Gang ${gang} pada jenis & bulan ini`
+            : "Tidak ada tagihan belum bayar untuk jenis & bulan ini",
+          created: 0,
+          totalKas: 0,
+        });
+      }
+      const bulanNama = [
+        "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+        "Juli", "Agustus", "September", "Oktober", "November", "Desember",
+      ][Number(bulan) - 1];
+      const tanggalTrx = tanggalBayar || `${Number(tahun)}-${String(Number(bulan)).padStart(2, "0")}-01`;
+      let totalKas = 0;
+      for (const t of list) {
+        const trx = await db.kasTransaction.create({
+          data: {
+            tanggal: tanggalTrx,
+            jenis: "masuk",
+            kategori: t.jenisTagihan,
+            jumlah: t.nominal,
+            keterangan: `${t.jenisTagihan} ${bulanNama} ${tahun} - ${t.warga.namaLengkap}`,
+            wargaId: t.wargaId,
+          },
+        });
+        await db.tagihan.update({
+          where: { id: t.id },
+          data: { status: "lunas", kasTrxId: trx.id },
+        });
+        totalKas += t.nominal;
+      }
+      return NextResponse.json({
+        success: true,
+        message: `${list.length} tagihan dilunasi${gang ? ` untuk Gang ${gang}` : ""} — kas bertambah Rp${totalKas.toLocaleString("id-ID")}`,
+        created: list.length,
+        totalKas,
+      });
+    }
+
     if (bulk) {
       // Generate massal — semua gang atau satu gang saja (mis. "D3/D4")
       const { jenisTagihan, nominal, bulan, tahun, keterangan, onlyActive = true, status = "belum_bayar", tanggalBayar, gang } = body;
