@@ -222,6 +222,18 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
   const [potonganSearch, setPotonganSearch] = useState("");
   const [potonganDraft, setPotonganDraft] = useState<Record<string, string>>({});
   const [potonganSavingId, setPotonganSavingId] = useState<string | null>(null);
+
+  // === Lunas Massal: tandai tagihan belum bayar jadi lunas + transaksi kas otomatis ===
+  const [lunasOpen, setLunasOpen] = useState(false);
+  const [lunasForm, setLunasForm] = useState({
+    jenisTagihan: JENIS_TAGIHAN[0],
+    bulan: String(new Date().getMonth() + 1),
+    tahun: String(new Date().getFullYear()),
+    gang: "all", // "all" = semua gang, atau label gang (mis. "D3/D4") untuk lunas per gang
+    tanggalBayar: todayISO(),
+  });
+  const [lunasList, setLunasList] = useState<Tagihan[]>([]);
+  const [lunasLoading, setLunasLoading] = useState(false);
   const [syncAllOpen, setSyncAllOpen] = useState(false);
   const [syncAllRunning, setSyncAllRunning] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -778,6 +790,76 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
     }
   }
 
+  // === Lunas Massal: pratinjau + eksekusi (POST /api/tagihan?bulk_lunas=true) ===
+  const fetchLunasPreview = useCallback(async () => {
+    setLunasLoading(true);
+    try {
+      const res = await authFetch(
+        `/api/tagihan?year=${lunasForm.tahun}&month=${lunasForm.bulan}&jenis=${encodeURIComponent(lunasForm.jenisTagihan)}&status=belum_bayar`
+      );
+      const json = await res.json();
+      setLunasList(res.ok ? json.data || [] : []);
+    } catch {
+      setLunasList([]);
+    } finally {
+      setLunasLoading(false);
+    }
+  }, [lunasForm.tahun, lunasForm.bulan, lunasForm.jenisTagihan]);
+
+  useEffect(() => {
+    if (lunasOpen) fetchLunasPreview();
+  }, [lunasOpen, fetchLunasPreview]);
+
+  // Yang akan dilunasi: tagihan belum bayar pada gang terpilih (atau semua jika "all")
+  const lunasTargets = useMemo(() => {
+    if (lunasForm.gang === "all") return lunasList;
+    return lunasList.filter((t) => gangOf(t.warga) === lunasForm.gang);
+  }, [lunasList, lunasForm.gang]);
+
+  const lunasTotalNominal = useMemo(
+    () => lunasTargets.reduce((a, b) => a + b.nominal, 0),
+    [lunasTargets]
+  );
+
+  async function handleLunasMassal() {
+    if (!lunasForm.jenisTagihan || !lunasForm.bulan || !lunasForm.tahun) {
+      toast({ title: "Validasi gagal", description: "Jenis, bulan, dan tahun wajib diisi", variant: "destructive" });
+      return;
+    }
+    if (lunasTargets.length === 0) {
+      toast({ title: "Tidak ada tagihan", description: "Tidak ada tagihan belum bayar yang cocok", variant: "destructive" });
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await authFetch("/api/tagihan?bulk_lunas=true", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jenisTagihan: lunasForm.jenisTagihan,
+          bulan: Number(lunasForm.bulan),
+          tahun: Number(lunasForm.tahun),
+          gang: lunasForm.gang === "all" ? undefined : lunasForm.gang,
+          tanggalBayar: lunasForm.tanggalBayar || undefined,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Gagal menandai lunas");
+      toast({ title: "Berhasil", description: json.message });
+      setLunasOpen(false);
+      fetchList();
+      onRefresh?.();
+    } catch (err) {
+      toast({
+        title: "Gagal",
+        description: err instanceof Error ? err.message : "Terjadi kesalahan",
+        variant: "destructive",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
   // Baris matriks: saring per gang + urut D1 -> D11
   const matrixWarga = useMemo(() => {
     return wargaList
@@ -954,6 +1036,16 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
                 <Percent className="h-4 w-4" />
                 <span className="hidden sm:inline">Potongan Iuran</span>
                 <span className="sm:hidden">Potongan</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setLunasOpen(true)}
+                className="gap-1.5 border-emerald-200 text-emerald-600 hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 dark:border-emerald-900 dark:text-emerald-400 dark:hover:bg-emerald-950/40 dark:hover:text-emerald-300"
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                <span className="hidden sm:inline">Lunas Massal</span>
+                <span className="sm:hidden">Lunas</span>
               </Button>
               <Button onClick={openCreate} className="gap-1.5 shadow-md bg-gradient-to-r from-violet-500 to-purple-600 hover:from-violet-600 hover:to-purple-700">
                 <Plus className="h-4 w-4" /> Input Tagihan
@@ -2189,6 +2281,112 @@ export function TagihanSection({ onRefresh }: { onRefresh?: () => void }) {
           <DialogFooter>
             <Button variant="outline" onClick={() => setPotonganOpen(false)}>
               Tutup
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Dialog Lunas Massal — tandai tagihan belum bayar jadi lunas (kas otomatis bertambah) */}
+      <Dialog open={lunasOpen} onOpenChange={setLunasOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Lunas Massal</DialogTitle>
+            <DialogDescription>
+              Tandai semua tagihan <b>BELUM BAYAR</b> pada bulan &amp; gang terpilih sebagai <b>SUDAH LUNAS</b> —
+              misal setelah uang iuran dari satu gang terkumpul. Setiap tagihan otomatis dibuatkan
+              <b> transaksi kas masuk</b> senilai nominal tagihan, jadi <b>saldo kas langsung bertambah</b>.
+              Yang sudah lunas tidak diutak-atik. Salah klik bisa dibatalkan: klik sel tagihan sekali lagi.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-2">
+              <Label htmlFor="lunasJenis">Jenis Tagihan *</Label>
+              <Select
+                value={lunasForm.jenisTagihan}
+                onValueChange={(v) => setLunasForm({ ...lunasForm, jenisTagihan: v })}
+              >
+                <SelectTrigger id="lunasJenis"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {jenisList.map((j) => (
+                    <SelectItem key={j} value={j}>{j}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="lunasBulan">Bulan *</Label>
+              <Select value={lunasForm.bulan} onValueChange={(v) => setLunasForm({ ...lunasForm, bulan: v })}>
+                <SelectTrigger id="lunasBulan"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {BULAN_NAMA.map((b, i) => (
+                    <SelectItem key={i} value={String(i + 1)}>{b}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="lunasTahun">Tahun *</Label>
+              <Input
+                id="lunasTahun"
+                type="number"
+                min="2020"
+                max="2100"
+                value={lunasForm.tahun}
+                onChange={(e) => setLunasForm({ ...lunasForm, tahun: e.target.value })}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="lunasGang">Gang</Label>
+              <Select value={lunasForm.gang} onValueChange={(v) => setLunasForm({ ...lunasForm, gang: v })}>
+                <SelectTrigger id="lunasGang"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Semua Gang</SelectItem>
+                  {gangs.map(([g, n]) => (
+                    <SelectItem key={g} value={g}>Gang {g}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2 col-span-2">
+              <Label htmlFor="lunasTanggal">Tanggal Pembayaran (untuk buku kas)</Label>
+              <Input
+                id="lunasTanggal"
+                type="date"
+                value={lunasForm.tanggalBayar}
+                onChange={(e) => setLunasForm({ ...lunasForm, tanggalBayar: e.target.value })}
+              />
+            </div>
+          </div>
+          <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/40 p-3 text-xs text-emerald-700 dark:text-emerald-300">
+            {lunasLoading ? (
+              <span className="inline-flex items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Menghitung tagihan...
+              </span>
+            ) : lunasTargets.length === 0 ? (
+              <>
+                <XCircle className="h-3.5 w-3.5 inline mr-1" />
+                Tidak ada tagihan BELUM BAYAR yang cocok — semua sudah lunas atau belum ada tagihannya.
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="h-3.5 w-3.5 inline mr-1" />
+                Akan melunasi <span className="font-bold">{lunasTargets.length} tagihan</span>
+                {lunasForm.gang !== "all" && <> milik <span className="font-bold">Gang {lunasForm.gang}</span></>} —
+                jenis {lunasForm.jenisTagihan}, {BULAN_NAMA[Number(lunasForm.bulan) - 1]} {lunasForm.tahun}.
+                Kas akan bertambah <span className="font-bold">{formatRupiah(lunasTotalNominal)}</span> ({lunasTargets.length} transaksi masuk).
+              </>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setLunasOpen(false)}>Batal</Button>
+            <Button
+              type="button"
+              disabled={lunasLoading || lunasTargets.length === 0 || saving}
+              onClick={handleLunasMassal}
+              className="gap-1.5 bg-emerald-600 hover:bg-emerald-700"
+            >
+              <CheckCircle2 className="h-4 w-4" />
+              Tandai Lunas ({lunasTargets.length})
             </Button>
           </DialogFooter>
         </DialogContent>
