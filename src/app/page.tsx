@@ -1105,8 +1105,8 @@ export default function HomePage() {
               </div>
             </div>
 
-            {/* Content with animation */}
-            <div className="py-4 sm:py-6">
+            {/* Content with animation (pb-24 = ruang untuk BottomNav di HP supaya bagian bawah tidak tertutup) */}
+            <div className="pt-4 pb-24 sm:pt-6 md:pb-6">
               <div className="mb-4">
                 <RoleBanner />
               </div>
