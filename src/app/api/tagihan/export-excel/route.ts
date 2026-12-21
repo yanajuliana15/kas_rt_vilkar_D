@@ -18,7 +18,7 @@ export async function GET(req: NextRequest) {
     ? `${tahun + 1}-01-01`
     : `${tahun}-${pad(bulan + 1)}-01`;
 
-  // ===== 1. DAFTAR GANG dari Struktur.koordinatorGang =====
+  // 1. Daftar gang dari Struktur.koordinatorGang
   const strukturGang = await prisma.struktur.findMany({
     where: { koordinatorGang: { not: null } },
     select: { koordinatorGang: true },
@@ -31,7 +31,7 @@ export async function GET(req: NextRequest) {
     )
   ).sort();
 
-  // ===== 2. SEMUA TRANSAKSI MASUK BULAN INI =====
+  // 2. Transaksi masuk bulan ini
   const trxMasuk = await prisma.kasTransaction.findMany({
     where: {
       jenis: 'masuk',
@@ -40,7 +40,6 @@ export async function GET(req: NextRequest) {
     select: { jumlah: true, keterangan: true, kategori: true },
   });
 
-  // Kelompokkan pemasukan per gang (cocokkan nama gang di keterangan/kategori)
   const pemasukanMap = new Map<string, number>();
   gangs.forEach((g) => pemasukanMap.set(g, 0));
 
@@ -54,7 +53,7 @@ export async function GET(req: NextRequest) {
 
   const totalPemasukan = trxMasuk.reduce((a, b) => a + Number(b.jumlah), 0);
 
-  // ===== 3. TOTAL PENGELUARAN BULAN INI =====
+  // 3. Total pengeluaran bulan ini
   const trxKeluar = await prisma.kasTransaction.aggregate({
     where: {
       jenis: 'keluar',
@@ -64,7 +63,7 @@ export async function GET(req: NextRequest) {
   });
   const totalPengeluaran = Number(trxKeluar._sum.jumlah || 0);
 
-  // ===== 4. SALDO AWAL (sebelum bulan ini) =====
+  // 4. Saldo awal
   const [masukSebelum, keluarSebelum] = await Promise.all([
     prisma.kasTransaction.aggregate({
       where: { jenis: 'masuk', tanggal: { lt: awalBulanStr } },
@@ -79,21 +78,19 @@ export async function GET(req: NextRequest) {
     Number(masukSebelum._sum.jumlah || 0) -
     Number(keluarSebelum._sum.jumlah || 0);
 
-  // ===== 5. HITUNG =====
+  // 5. Hitung
   const sisa = totalPemasukan - totalPengeluaran;
   const sisaSaldo = saldoAwal + sisa;
 
-  // ===== 6. BUILD EXCEL =====
+  // 6. Build Excel
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet(`Laporan ${namaBulan[bulan]} ${tahun}`);
 
-  // Judul
   ws.mergeCells('A1:D1');
   ws.getCell('A1').value = `LAPORAN KEUANGAN BULAN ${namaBulan[bulan].toUpperCase()} ${tahun}`;
   ws.getCell('A1').font = { bold: true, size: 14 };
   ws.getCell('A1').alignment = { horizontal: 'center' };
 
-  // Header tabel
   const headerRow = ws.getRow(3);
   headerRow.values = ['No', 'Nama Gang', 'Pemasukan (Rp)', 'Keterangan'];
   headerRow.font = { bold: true };
@@ -106,7 +103,6 @@ export async function GET(req: NextRequest) {
     };
   });
 
-  // Isi data per gang
   let rowIdx = 4;
   gangs.forEach((g, i) => {
     const row = ws.getRow(rowIdx++);
@@ -114,7 +110,6 @@ export async function GET(req: NextRequest) {
     row.getCell(3).numFmt = '#,##0';
   });
 
-  // Ringkasan
   const summaryRows: [string, number][] = [
     ['TOTAL PEMASUKAN', totalPemasukan],
     ['TOTAL PENGELUARAN', totalPengeluaran],
@@ -136,7 +131,6 @@ export async function GET(req: NextRequest) {
     }
   });
 
-  // Border semua sel data
   const lastRow = rowIdx - 1;
   for (let r = 3; r <= lastRow; r++) {
     ws.getRow(r).eachCell({ includeEmpty: true }, (cell) => {
