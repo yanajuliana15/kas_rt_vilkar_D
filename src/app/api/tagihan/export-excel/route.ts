@@ -2,6 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import ExcelJS from 'exceljs';
 import { prisma } from '@/lib/prisma';
 
+// Daftar gang — SAMA dengan GANG_SECTIONS di HomePage
+const GANG_LABELS = [
+  "D1/D2", "D3/D4", "D4/D5", "D5/D6", "D6/D7",
+  "D7/D8", "D8/D9", "D10", "D11"
+];
+
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const bulan = parseInt(searchParams.get('bulan') || String(new Date().getMonth() + 1));
@@ -18,20 +24,7 @@ export async function GET(req: NextRequest) {
     ? `${tahun + 1}-01-01`
     : `${tahun}-${pad(bulan + 1)}-01`;
 
-  // 1. Daftar gang dari Struktur.koordinatorGang
-  const strukturGang = await prisma.struktur.findMany({
-    where: { koordinatorGang: { not: null } },
-    select: { koordinatorGang: true },
-  });
-  const gangs: string[] = Array.from(
-    new Set(
-      strukturGang
-        .map((s) => s.koordinatorGang)
-        .filter((g): g is string => !!g && g.trim() !== '')
-    )
-  ).sort();
-
-  // 2. Transaksi masuk bulan ini
+  // ===== 1. Ambil semua transaksi MASUK bulan ini =====
   const trxMasuk = await prisma.kasTransaction.findMany({
     where: {
       jenis: 'masuk',
@@ -40,12 +33,13 @@ export async function GET(req: NextRequest) {
     select: { jumlah: true, keterangan: true, kategori: true },
   });
 
+  // Kelompokkan per GANG (cocokkan nama gang di keterangan/kategori)
   const pemasukanMap = new Map<string, number>();
-  gangs.forEach((g) => pemasukanMap.set(g, 0));
+  GANG_LABELS.forEach((g) => pemasukanMap.set(g, 0));
 
   trxMasuk.forEach((t) => {
     const teks = `${t.keterangan ?? ''} ${t.kategori ?? ''}`.toLowerCase();
-    const cocok = gangs.find((g) => teks.includes(g.toLowerCase()));
+    const cocok = GANG_LABELS.find((g) => teks.includes(g.toLowerCase()));
     if (cocok) {
       pemasukanMap.set(cocok, (pemasukanMap.get(cocok) ?? 0) + Number(t.jumlah));
     }
@@ -53,7 +47,7 @@ export async function GET(req: NextRequest) {
 
   const totalPemasukan = trxMasuk.reduce((a, b) => a + Number(b.jumlah), 0);
 
-  // 3. Total pengeluaran bulan ini
+  // ===== 2. Total PENGELUARAN =====
   const trxKeluar = await prisma.kasTransaction.aggregate({
     where: {
       jenis: 'keluar',
@@ -63,7 +57,7 @@ export async function GET(req: NextRequest) {
   });
   const totalPengeluaran = Number(trxKeluar._sum.jumlah || 0);
 
-  // 4. Saldo awal
+  // ===== 3. SALDO AWAL =====
   const [masukSebelum, keluarSebelum] = await Promise.all([
     prisma.kasTransaction.aggregate({
       where: { jenis: 'masuk', tanggal: { lt: awalBulanStr } },
@@ -78,21 +72,21 @@ export async function GET(req: NextRequest) {
     Number(masukSebelum._sum.jumlah || 0) -
     Number(keluarSebelum._sum.jumlah || 0);
 
-  // 5. Hitung
+  // ===== 4. HITUNG =====
   const sisa = totalPemasukan - totalPengeluaran;
   const sisaSaldo = saldoAwal + sisa;
 
-  // 6. Build Excel
+  // ===== 5. BUILD EXCEL =====
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet(`Laporan ${namaBulan[bulan]} ${tahun}`);
 
-  ws.mergeCells('A1:D1');
+  ws.mergeCells('A1:C1');
   ws.getCell('A1').value = `LAPORAN KEUANGAN BULAN ${namaBulan[bulan].toUpperCase()} ${tahun}`;
   ws.getCell('A1').font = { bold: true, size: 14 };
   ws.getCell('A1').alignment = { horizontal: 'center' };
 
   const headerRow = ws.getRow(3);
-  headerRow.values = ['No', 'Nama Gang', 'Pemasukan (Rp)', 'Keterangan'];
+  headerRow.values = ['No', 'Nama Gang', 'Pemasukan (Rp)'];
   headerRow.font = { bold: true };
   headerRow.alignment = { horizontal: 'center' };
   headerRow.eachCell((cell) => {
@@ -104,16 +98,16 @@ export async function GET(req: NextRequest) {
   });
 
   let rowIdx = 4;
-  gangs.forEach((g, i) => {
+  GANG_LABELS.forEach((g, i) => {
     const row = ws.getRow(rowIdx++);
-    row.values = [i + 1, g, pemasukanMap.get(g) ?? 0, ''];
+    row.values = [i + 1, g, pemasukanMap.get(g) ?? 0];
     row.getCell(3).numFmt = '#,##0';
   });
 
   const summaryRows: [string, number][] = [
     ['TOTAL PEMASUKAN', totalPemasukan],
     ['TOTAL PENGELUARAN', totalPengeluaran],
-    ['SISA (Pemasukan - Pengeluaran)', sisa],
+    ['SISA', sisa],
     ['SALDO AWAL BULAN', saldoAwal],
     ['SISA SALDO AKHIR', sisaSaldo],
   ];
@@ -142,9 +136,8 @@ export async function GET(req: NextRequest) {
   }
 
   ws.getColumn(1).width = 6;
-  ws.getColumn(2).width = 30;
+  ws.getColumn(2).width = 25;
   ws.getColumn(3).width = 20;
-  ws.getColumn(4).width = 25;
 
   const buffer = await wb.xlsx.writeBuffer();
   return new NextResponse(buffer, {
