@@ -1,212 +1,156 @@
-import { NextRequest, NextResponse } from "next/server";
-import { db } from "@/lib/db";
-import * as XLSX from "xlsx";
+import { NextRequest, NextResponse } from 'next/server';
+import ExcelJS from 'exceljs';
+import { prisma } from '@/lib/prisma';
 
-const NAMA_BULAN = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
-const NAMA_BULAN_PANJANG = [
-  "Januari", "Februari", "Maret", "April", "Mei", "Juni",
-  "Juli", "Agustus", "September", "Oktober", "November", "Desember",
-];
-
-// GET /api/tagihan/export-excel?tahun=2026&jenis=Iuran%20Bulanan
 export async function GET(req: NextRequest) {
-  try {
-    const { searchParams } = new URL(req.url);
-    const tahun = Number(searchParams.get("tahun")) || new Date().getFullYear();
-    const jenis = searchParams.get("jenis") || undefined;
+  const { searchParams } = new URL(req.url);
+  const bulan = parseInt(searchParams.get('bulan') || String(new Date().getMonth() + 1));
+  const tahun = parseInt(searchParams.get('tahun') || String(new Date().getFullYear()));
 
-    const tagihan = await db.tagihan.findMany({
-      where: {
-        tahun,
-        ...(jenis ? { jenisTagihan: jenis } : {}),
-      },
-      include: {
-        warga: { select: { namaLengkap: true, alias: true, noRumah: true, status: true } },
-      },
-      orderBy: [{ bulan: "asc" }, { createdAt: "asc" }],
+  const namaBulan = [
+    '', 'Januari','Februari','Maret','April','Mei','Juni',
+    'Juli','Agustus','September','Oktober','November','Desember'
+  ];
+
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const awalBulanStr  = `${tahun}-${pad(bulan)}-01`;
+  const akhirBulanStr = bulan === 12
+    ? `${tahun + 1}-01-01`
+    : `${tahun}-${pad(bulan + 1)}-01`;
+
+  // ===== 1. Ambil daftar GANG dari Struktur.koordinatorGang =====
+  const strukturGang = await prisma.struktur.findMany({
+    where: { koordinatorGang: { not: null } },
+    select: { koordinatorGang: true },
+  });
+  const gangs: string[] = Array.from(
+    new Set(
+      strukturGang
+        .map((s) => s.koordinatorGang)
+        .filter((g): g is string => !!g && g.trim() !== '')
+    )
+  ).sort();
+
+  // ===== 2. Transaksi MASUK bulan ini =====
+  const trxMasuk = await prisma.kasTransaction.findMany({
+    where: {
+      jenis: 'masuk',
+      tanggal: { gte: awalBulanStr, lt: akhirBulanStr },
+    },
+    select: { jumlah: true, keterangan: true, kategori: true },
+  });
+
+  const pemasukanMap = new Map<string, number>();
+  gangs.forEach((g) => pemasukanMap.set(g, 0));
+
+  trxMasuk.forEach((t) => {
+    const teks = `${t.keterangan ?? ''} ${t.kategori ?? ''}`.toLowerCase();
+    const cocok = gangs.find((g) => teks.includes(g.toLowerCase()));
+    if (cocok) {
+      pemasukanMap.set(cocok, (pemasukanMap.get(cocok) ?? 0) + Number(t.jumlah));
+    }
+  });
+
+  const totalPemasukan = trxMasuk.reduce((a, b) => a + Number(b.jumlah), 0);
+
+  // ===== 3. Total PENGELUARAN bulan ini =====
+  const trxKeluar = await prisma.kasTransaction.aggregate({
+    where: {
+      jenis: 'keluar',
+      tanggal: { gte: awalBulanStr, lt: akhirBulanStr },
+    },
+    _sum: { jumlah: true },
+  });
+  const totalPengeluaran = Number(trxKeluar._sum.jumlah || 0);
+
+  // ===== 4. SALDO AWAL =====
+  const [masukSebelum, keluarSebelum] = await Promise.all([
+    prisma.kasTransaction.aggregate({
+      where: { jenis: 'masuk', tanggal: { lt: awalBulanStr } },
+      _sum: { jumlah: true },
+    }),
+    prisma.kasTransaction.aggregate({
+      where: { jenis: 'keluar', tanggal: { lt: awalBulanStr } },
+      _sum: { jumlah: true },
+    }),
+  ]);
+  const saldoAwal =
+    Number(masukSebelum._sum.jumlah || 0) -
+    Number(keluarSebelum._sum.jumlah || 0);
+
+  // ===== 5. HITUNG =====
+  const sisa = totalPemasukan - totalPengeluaran;
+  const sisaSaldo = saldoAwal + sisa;
+
+  // ===== 6. BUILD EXCEL =====
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet(`Laporan ${namaBulan[bulan]} ${tahun}`);
+
+  ws.mergeCells('A1:D1');
+  ws.getCell('A1').value = `LAPORAN KEUANGAN BULAN ${namaBulan[bulan].toUpperCase()} ${tahun}`;
+  ws.getCell('A1').font = { bold: true, size: 14 };
+  ws.getCell('A1').alignment = { horizontal: 'center' };
+
+  const headerRow = ws.getRow(3);
+  headerRow.values = ['No', 'Nama Gang', 'Pemasukan (Rp)', 'Keterangan'];
+  headerRow.font = { bold: true };
+  headerRow.alignment = { horizontal: 'center' };
+  headerRow.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9E1F2' } };
+    cell.border = {
+      top: { style: 'thin' }, bottom: { style: 'thin' },
+      left: { style: 'thin' }, right: { style: 'thin' },
+    };
+  });
+
+  let rowIdx = 4;
+  gangs.forEach((g, i) => {
+    const row = ws.getRow(rowIdx++);
+    row.values = [i + 1, g, pemasukanMap.get(g) ?? 0, ''];
+    row.getCell(3).numFmt = '#,##0';
+  });
+
+  const summaryRows: [string, number][] = [
+    ['TOTAL PEMASUKAN', totalPemasukan],
+    ['TOTAL PENGELUARAN', totalPengeluaran],
+    ['SISA (Pemasukan - Pengeluaran)', sisa],
+    ['SALDO AWAL BULAN', saldoAwal],
+    ['SISA SALDO AKHIR', sisaSaldo],
+  ];
+
+  summaryRows.forEach(([label, val]) => {
+    const row = ws.getRow(rowIdx++);
+    row.getCell(2).value = label;
+    row.getCell(3).value = val;
+    row.getCell(3).numFmt = '#,##0';
+    row.getCell(2).font = { bold: true };
+    row.getCell(3).font = { bold: true };
+    if (label === 'SISA SALDO AKHIR') {
+      row.getCell(2).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
+      row.getCell(3).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
+    }
+  });
+
+  const lastRow = rowIdx - 1;
+  for (let r = 3; r <= lastRow; r++) {
+    ws.getRow(r).eachCell({ includeEmpty: true }, (cell) => {
+      cell.border = {
+        top: { style: 'thin' }, bottom: { style: 'thin' },
+        left: { style: 'thin' }, right: { style: 'thin' },
+      };
     });
-
-    // Kelompokkan data per warga
-    type CellInfo = { total: number; paid: number; count: number };
-    const wargaMap = new Map<
-      string,
-      { nama: string; noRumah: string; months: Map<number, CellInfo> }
-    >();
-
-    for (const t of tagihan) {
-      let w = wargaMap.get(t.wargaId);
-      if (!w) {
-        w = {
-          nama: t.warga?.namaLengkap || "-",
-          noRumah: t.warga?.noRumah || "-",
-          months: new Map(),
-        };
-        wargaMap.set(t.wargaId, w);
-      }
-      const c = w.months.get(t.bulan) || { total: 0, paid: 0, count: 0 };
-      c.total += t.nominal;
-      if (t.status === "lunas") c.paid += t.nominal;
-      c.count += 1;
-      w.months.set(t.bulan, c);
-    }
-
-    const wargaRows = Array.from(wargaMap.entries()).sort((a, b) =>
-      a[1].nama.localeCompare(b[1].nama)
-    );
-
-    const wb = XLSX.utils.book_new();
-
-    // ============ SHEET 1: MATRIKS 12 BULAN ============
-    const aoa1: (string | number)[][] = [];
-    aoa1.push([`LAPORAN TAGIHAN WARGA TAHUN ${tahun}${jenis ? ` (${jenis})` : ""}`]);
-    aoa1.push([`Dibuat: ${new Date().toLocaleString("id-ID")}`]);
-    aoa1.push([]);
-    aoa1.push([
-      "No", "Nama Warga", "No. Rumah",
-      ...NAMA_BULAN,
-      "Total Tagihan", "Terbayar", "Kekurangan",
-    ]);
-
-    let grandTotal = 0;
-    let grandPaid = 0;
-    const monthTotals: number[] = Array(12).fill(0);
-
-    wargaRows.forEach(([, w], idx) => {
-      let total = 0;
-      let paid = 0;
-      const line: (string | number)[] = [idx + 1, w.nama, w.noRumah];
-      for (let m = 1; m <= 12; m++) {
-        const c = w.months.get(m);
-        if (!c) {
-          line.push("-");
-          continue;
-        }
-        total += c.total;
-        paid += c.paid;
-        monthTotals[m - 1] += c.total;
-        line.push(c.paid >= c.total ? "Lunas" : c.paid > 0 ? "Sebagian" : "Belum");
-      }
-      grandTotal += total;
-      grandPaid += paid;
-      line.push(total, paid, total - paid);
-      aoa1.push(line);
-    });
-
-    if (wargaRows.length === 0) {
-      aoa1.push(["", "Tidak ada data tagihan untuk tahun ini", ...Array(16).fill("")]);
-    }
-
-    const totalLine: (string | number)[] = [
-      "", "TOTAL", "", ...monthTotals, grandTotal, grandPaid, grandTotal - grandPaid,
-    ];
-    aoa1.push([]);
-    aoa1.push(totalLine);
-
-    const ws1 = XLSX.utils.aoa_to_sheet(aoa1);
-    ws1["!cols"] = [
-      { wch: 5 }, { wch: 28 }, { wch: 10 },
-      ...Array(12).fill({ wch: 9 }),
-      { wch: 15 }, { wch: 14 }, { wch: 14 },
-    ];
-    XLSX.utils.book_append_sheet(wb, ws1, "Tagihan 12 Bulan");
-
-    // ============ SHEET 2: RINCIAN SEMUA TAGIHAN ============
-    const aoa2: (string | number)[][] = [];
-    aoa2.push([`RINCIAN TAGIHAN WARGA TAHUN ${tahun}${jenis ? ` (${jenis})` : ""}`]);
-    aoa2.push([]);
-    aoa2.push([
-      "No", "Nama Warga", "No. Rumah", "Jenis Tagihan",
-      "Bulan", "Tahun", "Nominal", "Status", "Keterangan",
-    ]);
-
-    const sorted = [...tagihan].sort(
-      (a, b) =>
-        (a.warga?.namaLengkap || "").localeCompare(b.warga?.namaLengkap || "") ||
-        a.bulan - b.bulan
-    );
-    sorted.forEach((t, idx) => {
-      aoa2.push([
-        idx + 1,
-        t.warga?.namaLengkap || "-",
-        t.warga?.noRumah || "-",
-        t.jenisTagihan,
-        NAMA_BULAN_PANJANG[t.bulan - 1] || String(t.bulan),
-        t.tahun,
-        t.nominal,
-        t.status === "lunas" ? "LUNAS" : "BELUM BAYAR",
-        t.keterangan || "",
-      ]);
-    });
-
-    if (sorted.length === 0) {
-      aoa2.push(["", "Tidak ada data", ...Array(7).fill("")]);
-    }
-
-    const ws2 = XLSX.utils.aoa_to_sheet(aoa2);
-    ws2["!cols"] = [
-      { wch: 5 }, { wch: 28 }, { wch: 10 }, { wch: 18 },
-      { wch: 12 }, { wch: 7 }, { wch: 14 }, { wch: 14 }, { wch: 24 },
-    ];
-    // format kolom Nominal (kolom index 6) sebagai angka ribuan
-    for (let r = 3; r < aoa2.length; r++) {
-      const addr = XLSX.utils.encode_cell({ r, c: 6 });
-      const cell = ws2[addr] as XLSX.CellObject | undefined;
-      if (cell && typeof cell.v === "number") cell.z = "#,##0";
-    }
-    XLSX.utils.book_append_sheet(wb, ws2, "Rincian Tagihan");
-
-    // ============ SHEET 3: REKAP PER JENIS ============
-    const jenisMap = new Map<string, { count: number; total: number; paid: number }>();
-    for (const t of tagihan) {
-      const j = jenisMap.get(t.jenisTagihan) || { count: 0, total: 0, paid: 0 };
-      j.count += 1;
-      j.total += t.nominal;
-      if (t.status === "lunas") j.paid += t.nominal;
-      jenisMap.set(t.jenisTagihan, j);
-    }
-
-    const aoa3: (string | number)[][] = [];
-    aoa3.push([`REKAP TAGIHAN PER JENIS - TAHUN ${tahun}`]);
-    aoa3.push([]);
-    aoa3.push(["Jenis Tagihan", "Jumlah Record", "Total Nominal", "Terbayar", "Kekurangan"]);
-    let rCount = 0, rTotal = 0, rPaid = 0;
-    for (const [nama, j] of Array.from(jenisMap.entries()).sort((a, b) =>
-      a[0].localeCompare(b[0])
-    )) {
-      aoa3.push([nama, j.count, j.total, j.paid, j.total - j.paid]);
-      rCount += j.count;
-      rTotal += j.total;
-      rPaid += j.paid;
-    }
-    aoa3.push(["TOTAL", rCount, rTotal, rPaid, rTotal - rPaid]);
-
-    const ws3 = XLSX.utils.aoa_to_sheet(aoa3);
-    ws3["!cols"] = [{ wch: 22 }, { wch: 14 }, { wch: 15 }, { wch: 15 }, { wch: 15 }];
-    for (let r = 3; r < aoa3.length; r++) {
-      for (const c of [2, 3, 4]) {
-        const addr = XLSX.utils.encode_cell({ r, c });
-        const cell = ws3[addr] as XLSX.CellObject | undefined;
-        if (cell && typeof cell.v === "number") cell.z = "#,##0";
-      }
-    }
-    XLSX.utils.book_append_sheet(wb, ws3, "Rekap Jenis");
-
-    // ============ GENERATE FILE ============
-    const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
-    const filename = `tagihan-warga-${tahun}.xlsx`;
-
-    return new NextResponse(buf, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "Content-Disposition": `attachment; filename="${filename}"`,
-        "Content-Length": String(buf.length),
-      },
-    });
-  } catch (e) {
-    return NextResponse.json(
-      { error: "Gagal export Excel tagihan", detail: String(e) },
-      { status: 500 }
-    );
   }
+
+  ws.getColumn(1).width = 6;
+  ws.getColumn(2).width = 30;
+  ws.getColumn(3).width = 20;
+  ws.getColumn(4).width = 25;
+
+  const buffer = await wb.xlsx.writeBuffer();
+  return new NextResponse(buffer, {
+    headers: {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="Laporan_Keuangan_${namaBulan[bulan]}_${tahun}.xlsx"`,
+    },
+  });
 }
